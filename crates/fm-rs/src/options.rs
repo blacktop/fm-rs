@@ -78,10 +78,27 @@ pub struct GenerationOptions {
     #[serde(rename = "maximumResponseTokens")]
     pub max_response_tokens: Option<u32>,
 
+    /// Top-k sampling cutoff (number of highest-probability tokens considered).
+    ///
+    /// Maps to Apple's `GenerationOptions.SamplingMode.random(top:seed:)`.
+    /// Ignored when [`sampling`](Self::sampling) is [`Sampling::Greedy`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "topK")]
+    pub top_k: Option<u32>,
+
+    /// Nucleus (top-p) sampling probability threshold in `(0.0, 1.0]`.
+    ///
+    /// Maps to Apple's `GenerationOptions.SamplingMode.random(probabilityThreshold:seed:)`.
+    /// Ignored when [`sampling`](Self::sampling) is [`Sampling::Greedy`] or
+    /// when [`top_k`](Self::top_k) is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "probabilityThreshold")]
+    pub probability_threshold: Option<f64>,
+
     /// Random seed for reproducible generation.
     ///
-    /// **Note**: This field is currently not supported by Apple's `GenerationOptions` API
-    /// and is ignored. It is included for potential future use.
+    /// Passed to Apple's `GenerationOptions.SamplingMode.random(top:seed:)` or
+    /// `.random(probabilityThreshold:seed:)` when using random sampling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
 
@@ -112,6 +129,8 @@ pub struct GenerationOptionsBuilder {
     temperature: Option<f64>,
     sampling: Option<Sampling>,
     max_response_tokens: Option<u32>,
+    top_k: Option<u32>,
+    probability_threshold: Option<f64>,
     seed: Option<u64>,
     tool_calling_mode: Option<ToolCallingMode>,
 }
@@ -168,10 +187,40 @@ impl GenerationOptionsBuilder {
         self
     }
 
-    /// Sets the random seed for reproducible generation.
+    /// Sets the top-k sampling cutoff (must be greater than zero).
     ///
-    /// **Note**: This is currently not supported by Apple's `GenerationOptions` API
-    /// and will be ignored. Included for potential future use.
+    /// Ignored when `k == 0` or when [`Sampling::Greedy`] is selected.
+    pub fn top_k(mut self, k: u32) -> Self {
+        if k > 0 {
+            self.top_k = Some(k);
+        }
+        self
+    }
+
+    /// Sets the nucleus (top-p) sampling probability threshold in `(0.0, 1.0]`.
+    ///
+    /// Values outside `(0.0, 1.0]` are ignored.
+    pub fn probability_threshold(mut self, threshold: f64) -> Self {
+        if threshold.is_finite() && threshold > 0.0 && threshold <= 1.0 {
+            self.probability_threshold = Some(threshold);
+        }
+        self
+    }
+
+    /// Sets the nucleus (top-p) sampling probability threshold, returning an
+    /// error if out of `(0.0, 1.0]`.
+    pub fn try_probability_threshold(mut self, threshold: f64) -> Result<Self, crate::Error> {
+        if threshold.is_finite() && threshold > 0.0 && threshold <= 1.0 {
+            self.probability_threshold = Some(threshold);
+            Ok(self)
+        } else {
+            Err(crate::Error::InvalidInput(format!(
+                "Probability threshold must be in (0.0, 1.0], got {threshold}"
+            )))
+        }
+    }
+
+    /// Sets the random seed for reproducible generation.
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = Some(seed);
         self
@@ -191,6 +240,8 @@ impl GenerationOptionsBuilder {
             temperature: self.temperature,
             sampling: self.sampling,
             max_response_tokens: self.max_response_tokens,
+            top_k: self.top_k,
+            probability_threshold: self.probability_threshold,
             seed: self.seed,
             tool_calling_mode: self.tool_calling_mode,
         }
@@ -269,5 +320,34 @@ mod tests {
         assert_eq!(ReasoningLevel::Light.as_ffi_code(), 1);
         assert_eq!(ReasoningLevel::Moderate.as_ffi_code(), 2);
         assert_eq!(ReasoningLevel::Deep.as_ffi_code(), 3);
+    }
+
+    #[test]
+    fn top_k_and_probability_threshold_serialize_and_validate() {
+        let options = GenerationOptions::builder()
+            .top_k(40)
+            .probability_threshold(0.9)
+            .seed(123)
+            .build();
+        let json = options.to_json();
+        assert!(json.contains(r#""topK":40"#));
+        assert!(json.contains(r#""probabilityThreshold":0.9"#));
+        assert!(json.contains(r#""seed":123"#));
+
+        assert!(
+            GenerationOptions::builder()
+                .try_probability_threshold(0.0)
+                .is_err()
+        );
+        assert!(
+            GenerationOptions::builder()
+                .try_probability_threshold(1.5)
+                .is_err()
+        );
+        assert!(
+            GenerationOptions::builder()
+                .try_probability_threshold(1.0)
+                .is_ok()
+        );
     }
 }

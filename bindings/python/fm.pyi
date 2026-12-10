@@ -123,6 +123,8 @@ class GenerationOptions:
         temperature: Optional[float] = None,
         sampling: Optional[Sampling] = None,
         max_response_tokens: Optional[int] = None,
+        top_k: Optional[int] = None,
+        probability_threshold: Optional[float] = None,
         seed: Optional[int] = None,
         tool_calling_mode: Optional[Literal["allowed", "required", "disallowed"]] = None,
     ) -> None:
@@ -132,7 +134,9 @@ class GenerationOptions:
             temperature: Temperature for sampling (0.0-2.0). Higher values produce more random outputs.
             sampling: Sampling strategy (Greedy or Random).
             max_response_tokens: Maximum number of tokens in the response.
-            seed: Random seed for reproducible generation (currently not supported by Apple's API).
+            top_k: Top-k sampling cutoff (must be > 0).
+            probability_threshold: Nucleus (top-p) sampling threshold in (0.0, 1.0].
+            seed: Random seed for reproducible generation when using random sampling.
             tool_calling_mode: "allowed", "required", or "disallowed"
                 (macOS/iOS 27+; ignored on older SDKs and runtimes).
         """
@@ -144,6 +148,10 @@ class GenerationOptions:
     def sampling(self) -> Optional[Sampling]: ...
     @property
     def max_response_tokens(self) -> Optional[int]: ...
+    @property
+    def top_k(self) -> Optional[int]: ...
+    @property
+    def probability_threshold(self) -> Optional[float]: ...
     @property
     def seed(self) -> Optional[int]: ...
 
@@ -167,16 +175,36 @@ class SessionUsage:
         ...
 
 class Attachment:
-    """An image attachment for multimodal prompting (macOS/iOS 27+)."""
+    """An image or typed-data attachment for multimodal prompting (macOS/iOS 27+)."""
 
     @staticmethod
-    def file(path: str, *, label: Optional[str] = None) -> Attachment:
+    def file(
+        path: str,
+        *,
+        label: Optional[str] = None,
+        orientation: Optional[int] = None,
+    ) -> Attachment:
         """Creates an image attachment from a file path."""
         ...
 
     @staticmethod
-    def image_bytes(data: bytes, *, label: Optional[str] = None) -> Attachment:
+    def image_bytes(
+        data: bytes,
+        *,
+        label: Optional[str] = None,
+        orientation: Optional[int] = None,
+    ) -> Attachment:
         """Creates an image attachment from encoded image bytes (PNG, JPEG, HEIC, ...)."""
+        ...
+
+    @staticmethod
+    def data(
+        content_type: str,
+        data: bytes,
+        *,
+        label: Optional[str] = None,
+    ) -> Attachment:
+        """Creates a generic typed-data attachment with a UTType identifier (macOS/iOS 27.2+)."""
         ...
 
 class Response:
@@ -195,11 +223,38 @@ class Response:
     def __str__(self) -> str: ...
     def __len__(self) -> int: ...
 
+class ModelCapabilities:
+    """Capabilities advertised by a Foundation Models 27+ model."""
+
+    @property
+    def vision(self) -> bool: ...
+    @property
+    def guided_generation(self) -> bool: ...
+    @property
+    def reasoning(self) -> bool: ...
+    @property
+    def tool_calling(self) -> bool: ...
+
+class ModelVariant:
+    """Variant metadata for the on-device SystemLanguageModel (macOS/iOS 27+)."""
+
+    @property
+    def display_name(self) -> str: ...
+    @property
+    def kind(self) -> Literal["core3", "core_advanced3", "unknown"]: ...
+
 class SystemLanguageModel:
     """The system language model provided by Apple Intelligence."""
 
-    def __init__(self) -> None:
-        """Creates the default system language model.
+    def __init__(
+        self,
+        *,
+        use_case: Optional[Literal["general", "content_tagging"]] = None,
+        guardrails: Optional[
+            Literal["default", "permissive_content_transformations"]
+        ] = None,
+    ) -> None:
+        """Creates a system language model.
 
         Raises:
             ModelNotAvailableError: If the model cannot be created.
@@ -224,6 +279,30 @@ class SystemLanguageModel:
         """
         ...
 
+    def capabilities(self) -> ModelCapabilities:
+        """Returns the capabilities advertised by this model (macOS/iOS 27+)."""
+        ...
+
+    def variant(self) -> ModelVariant:
+        """Returns the active on-device model variant (macOS/iOS 27+)."""
+        ...
+
+    def supports_locale(self, locale_identifier: str) -> bool:
+        """Checks whether the model supports the given locale identifier."""
+        ...
+
+    def supported_languages(self) -> list[str]:
+        """Returns the sorted BCP-47 language identifiers supported by this model."""
+        ...
+
+    def supports_data_attachment_type(self, uti: str) -> bool:
+        """Checks whether the model supports attaching raw data of the given UTType (macOS/iOS 27.2+)."""
+        ...
+
+    def supports_data_entry_type(self, uti: str) -> bool:
+        """Checks whether the model supports transcript data entries of the given UTType (macOS/iOS 27.2+)."""
+        ...
+
     def ensure_available(self) -> None:
         """Returns an error if the model is unavailable.
 
@@ -245,7 +324,14 @@ class Session:
         instructions: Optional[str] = None,
         tools: Optional[list[Any]] = None,
         system_tools: Optional[
-            list[Literal["ocr", "barcode_reader", "spotlight_search"]]
+            list[
+                Literal[
+                    "ocr",
+                    "barcode_reader",
+                    "spotlight_search",
+                    "spotlight_search_compact",
+                ]
+            ]
         ] = None,
     ) -> None:
         """Creates a new session with the given model.
@@ -270,12 +356,36 @@ class Session:
         attachments: list[Attachment],
         options: Optional[GenerationOptions] = None,
     ) -> Response:
-        """Sends a prompt with image attachments (macOS/iOS 27+).
+        """Sends a prompt with image or typed-data attachments (macOS/iOS 27+).
 
         Raises:
             UnsupportedPlatformError: On pre-27 build SDKs or runtimes.
             UnsupportedCapabilityError: If the model cannot process images.
         """
+        ...
+
+    def stream_response_with_attachments(
+        self,
+        prompt: str,
+        attachments: list[Attachment],
+        on_chunk: Callable[[str], None],
+        options: Optional[GenerationOptions] = None,
+    ) -> None:
+        """Sends a prompt with attachments and streams incremental text deltas (macOS/iOS 27+)."""
+        ...
+
+    def respond_structured_with_attachments(
+        self,
+        prompt: str,
+        attachments: list[Attachment],
+        schema: dict[str, Any],
+        options: Optional[GenerationOptions] = None,
+    ) -> dict[str, Any]:
+        """Sends a prompt with attachments and returns a parsed structured JSON dict (macOS/iOS 27+)."""
+        ...
+
+    def last_response_usage(self) -> Optional[SessionUsage]:
+        """Returns exact token usage recorded for the most recent completed response (macOS/iOS 27+)."""
         ...
 
     def usage(self) -> SessionUsage:

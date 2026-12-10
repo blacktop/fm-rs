@@ -1,4 +1,4 @@
-// Foundation Models 27 session APIs shared by all models.
+// Foundation Models 27 session and model APIs shared across models.
 // Selected by build.rs when the build SDK is 27.0 or newer;
 // session_27_fallback.swift preserves the C ABI on older SDKs.
 
@@ -19,6 +19,80 @@ import ImageIO
 
 private let foundationModels27Requirement =
     "This API requires macOS 27.0, iOS 27.0, visionOS 27.0, or later"
+
+// MARK: - Model Capabilities & Variant
+
+private struct ModelCapabilitiesDTO: Encodable {
+    let vision: Bool
+    let guidedGeneration: Bool
+    let reasoning: Bool
+    let toolCalling: Bool
+}
+
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+func languageModelCapabilitiesJson<M: LanguageModel>(_ model: M) -> String? {
+    let caps = model.capabilities
+    let dto = ModelCapabilitiesDTO(
+        vision: caps.contains(.vision),
+        guidedGeneration: caps.contains(.guidedGeneration),
+        reasoning: caps.contains(.reasoning),
+        toolCalling: caps.contains(.toolCalling)
+    )
+    guard let data = try? JSONEncoder().encode(dto) else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+
+func systemModelCapabilitiesHandler(_ model: SystemLanguageModel) -> (() -> String?)? {
+    guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else {
+        return nil
+    }
+    return { languageModelCapabilitiesJson(model) }
+}
+
+private struct ModelVariantDTO: Encodable {
+    let displayName: String
+    let kind: String
+}
+
+/// Returns the on-device `SystemLanguageModel.variant` as JSON (Foundation Models 27).
+@_cdecl("fm_model_system_variant")
+public func fm_model_system_variant(
+    _ modelPtr: UnsafeMutableRawPointer,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> UnsafeMutablePointer<CChar>? {
+    guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else {
+        errorOut?.pointee = createError(foundationModels27Requirement, code: .unsupportedPlatform)
+        return nil
+    }
+
+    let modelBox = Unmanaged<AnyObject>.fromOpaque(modelPtr).takeUnretainedValue() as! LanguageModelBox
+    guard let model = modelBox.systemModel else {
+        errorOut?.pointee = createError(
+            "Model variant is only available for SystemLanguageModel",
+            code: .unsupportedPlatform
+        )
+        return nil
+    }
+
+    let variant = model.variant
+    let kind: String
+    if variant == .core3 {
+        kind = "core3"
+    } else if variant == .coreAdvanced3 {
+        kind = "coreAdvanced3"
+    } else {
+        kind = "unknown"
+    }
+
+    let dto = ModelVariantDTO(displayName: variant.displayName, kind: kind)
+    guard let data = try? JSONEncoder().encode(dto),
+          let json = String(data: data, encoding: .utf8)
+    else {
+        errorOut?.pointee = createError("Failed to encode model variant", code: .unknown)
+        return nil
+    }
+    return strdup(json)
+}
 
 /// Maps Foundation Models 27 error types onto stable FFI codes, covering the
 /// general `LanguageModelError` plus the split `SystemLanguageModel.Error`
@@ -139,6 +213,20 @@ func makeBuiltinTools(
                 )
                 return nil
             #endif
+        case "spotlightSearchCompact":
+            #if canImport(_CoreSpotlight_FoundationModels)
+                let config = SpotlightSearchTool.Configuration(
+                    sources: [.coreSpotlight],
+                    guide: SpotlightSearchTool.Guide(level: .complete, format: .compact)
+                )
+                tools.append(SpotlightSearchTool(configuration: config))
+            #else
+                errorOut?.pointee = createError(
+                    "The Spotlight search tool is not available in this platform SDK",
+                    code: .unsupportedPlatform
+                )
+                return nil
+            #endif
         default:
             errorOut?.pointee = createError(
                 "Unknown built-in tool '\(name)'",
@@ -177,6 +265,16 @@ func responseUsageJson<Content>(_ response: LanguageModelSession.Response<Conten
         return nil
     }
     return usageJson(response.usage)
+}
+
+/// Captures a streaming snapshot's exact token usage as JSON (Foundation Models 27).
+func snapshotUsageJson<Content>(
+    _ snapshot: LanguageModelSession.ResponseStream<Content>.Snapshot
+) -> String? {
+    guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else {
+        return nil
+    }
+    return usageJson(snapshot.usage)
 }
 
 /// Returns cumulative session token usage as JSON (Foundation Models 27).
@@ -271,97 +369,201 @@ public func fm_session_set_transcript_error_policy(
     return true
 }
 
-// MARK: - Multimodal Attachments
+// MARK: - Multimodal & Typed Data Attachments
 
 private struct AttachmentDTO: Decodable {
     let kind: String
     let path: String?
     let bufferIndex: Int?
+    let contentType: String?
+    let orientation: UInt32?
     let label: String?
 }
 
-private struct PreparedImageAttachment: Sendable {
+private struct PreparedAttachment: Sendable {
     enum Source: Sendable {
-        case file(URL)
-        case data(Data)
+        case file(URL, orientation: CGImagePropertyOrientation?)
+        case imageData(Data, orientation: CGImagePropertyOrientation?)
+        case typedData(contentTypeUti: String, data: Data)
     }
 
     let source: Source
     let label: String?
 }
 
-private struct AttachmentInputError: Error, LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
+private func parseOrientation(_ raw: UInt32?) throws -> CGImagePropertyOrientation? {
+    guard let raw else { return nil }
+    guard let orientation = CGImagePropertyOrientation(rawValue: raw) else {
+        throw InvalidInputError(
+            message: "Image orientation must be an EXIF value between 1 and 8, got \(raw)"
+        )
+    }
+    return orientation
 }
 
-private func prepareImageAttachments(
-    from dtos: [AttachmentDTO],
+private func copyAttachmentBuffer(
+    index: Int?,
+    buffers: UnsafePointer<UnsafePointer<UInt8>?>?,
+    bufferLens: UnsafePointer<UInt>?,
+    bufferCount: Int32,
+    kindLabel: String
+) throws -> Data {
+    guard let index,
+          index >= 0,
+          index < Int(bufferCount),
+          let buffers,
+          let bufferLens,
+          let base = buffers[index]
+    else {
+        throw InvalidInputError(message: "\(kindLabel) attachment references an invalid buffer")
+    }
+    let count = Int(bufferLens[index])
+    return count == 0 ? Data() : Data(bytes: base, count: count)
+}
+
+private func decodeAttachments(
+    attachmentsJson: UnsafePointer<CChar>,
     buffers: UnsafePointer<UnsafePointer<UInt8>?>?,
     bufferLens: UnsafePointer<UInt>?,
     bufferCount: Int32
-) throws -> [PreparedImageAttachment] {
-    var inputs: [PreparedImageAttachment] = []
+) throws -> [PreparedAttachment] {
+    let attachmentsString = String(cString: attachmentsJson)
+    guard let attachmentsData = attachmentsString.data(using: .utf8),
+          let dtos = try? JSONDecoder().decode([AttachmentDTO].self, from: attachmentsData)
+    else {
+        throw InvalidInputError(message: "Invalid attachments JSON")
+    }
+
+    var inputs: [PreparedAttachment] = []
     for dto in dtos {
-        let source: PreparedImageAttachment.Source
+        let source: PreparedAttachment.Source
         switch dto.kind {
         case "file":
             guard let path = dto.path else {
-                throw AttachmentInputError(message: "File attachment is missing a path")
+                throw InvalidInputError(message: "File attachment is missing a path")
             }
-            source = .file(URL(fileURLWithPath: path))
+            let orientation = try parseOrientation(dto.orientation)
+            source = .file(URL(fileURLWithPath: path), orientation: orientation)
         case "data":
-            guard let index = dto.bufferIndex,
-                  index >= 0,
-                  index < Int(bufferCount),
-                  let buffers,
-                  let bufferLens,
-                  let base = buffers[index]
-            else {
-                throw AttachmentInputError(message: "Data attachment references an invalid buffer")
-            }
-            let data = Data(bytes: base, count: Int(bufferLens[index]))
+            let orientation = try parseOrientation(dto.orientation)
+            let data = try copyAttachmentBuffer(
+                index: dto.bufferIndex,
+                buffers: buffers,
+                bufferLens: bufferLens,
+                bufferCount: bufferCount,
+                kindLabel: "Data"
+            )
             guard let imageSource = CGImageSourceCreateWithData(data as CFData, nil),
                   CGImageSourceGetCount(imageSource) > 0
             else {
-                throw AttachmentInputError(message: "Data attachment is not a decodable image")
+                throw InvalidInputError(message: "Data attachment is not a decodable image")
             }
-            source = .data(data)
+            source = .imageData(data, orientation: orientation)
+        case "typedData":
+            guard let contentType = dto.contentType, !contentType.isEmpty else {
+                throw InvalidInputError(message: "Typed data attachment is missing contentType")
+            }
+            let data = try copyAttachmentBuffer(
+                index: dto.bufferIndex,
+                buffers: buffers,
+                bufferLens: bufferLens,
+                bufferCount: bufferCount,
+                kindLabel: "Typed data"
+            )
+            source = .typedData(contentTypeUti: contentType, data: data)
         default:
-            throw AttachmentInputError(message: "Attachment kind must be \"file\" or \"data\"")
+            throw InvalidInputError(
+                message: "Attachment kind must be \"file\", \"data\", or \"typedData\""
+            )
         }
-        inputs.append(PreparedImageAttachment(source: source, label: dto.label))
+        inputs.append(PreparedAttachment(source: source, label: dto.label))
     }
     return inputs
 }
 
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-private func makeImageAttachments(
-    from inputs: [PreparedImageAttachment]
-) throws -> [Attachment<ImageAttachmentContent>] {
-    var attachments: [Attachment<ImageAttachmentContent>] = []
+private func buildAttachmentPrompt(
+    promptText: String,
+    from inputs: [PreparedAttachment]
+) throws -> Prompt {
+    var parts: [Prompt] = [Prompt(promptText)]
     for input in inputs {
-        var attachment: Attachment<ImageAttachmentContent>
         switch input.source {
-        case .file(let url):
-            attachment = Attachment(imageURL: url)
-        case .data(let data):
+        case .file(let url, let orientation):
+            var attachment = Attachment(imageURL: url, orientation: orientation)
+            if let label = input.label {
+                attachment = attachment.label(label)
+            }
+            parts.append(attachment.promptRepresentation)
+        case .imageData(let data, let orientation):
             guard let source = CGImageSourceCreateWithData(data as CFData, nil),
                   let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
             else {
-                throw AttachmentInputError(message: "Data attachment is not a decodable image")
+                throw InvalidInputError(message: "Data attachment is not a decodable image")
             }
-            attachment = Attachment(cgImage)
+            var attachment = Attachment(cgImage, orientation: orientation)
+            if let label = input.label {
+                attachment = attachment.label(label)
+            }
+            parts.append(attachment.promptRepresentation)
+        case .typedData(let uti, let data):
+            let part = try makeDataAttachmentPrompt(
+                contentTypeUti: uti,
+                data: data,
+                label: input.label
+            )
+            parts.append(part)
         }
-        if let label = input.label {
-            attachment = attachment.label(label)
-        }
-        attachments.append(attachment)
     }
-    return attachments
+    return Prompt(parts)
 }
 
-/// Sends a prompt with image attachments and blocks until the response is
+private func respondWithAttachments(
+    sessionPtr: UnsafeMutableRawPointer,
+    promptString: String,
+    optionsJson: UnsafePointer<CChar>?,
+    attachmentsJson: UnsafePointer<CChar>,
+    buffers: UnsafePointer<UnsafePointer<UInt8>?>?,
+    bufferLens: UnsafePointer<UInt>?,
+    bufferCount: Int32,
+    timeoutMs: UInt64?,
+    errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
+    transform: (String) -> String = { $0 }
+) -> UnsafeMutablePointer<CChar>? {
+    guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else {
+        errorOut?.pointee = createError(foundationModels27Requirement, code: .unsupportedPlatform)
+        return nil
+    }
+
+    let state = Unmanaged<AnyObject>.fromOpaque(sessionPtr).takeUnretainedValue() as! SessionState
+    let options = parseGenerationOptions(optionsJson)
+
+    do {
+        let attachmentInputs = try decodeAttachments(
+            attachmentsJson: attachmentsJson,
+            buffers: buffers,
+            bufferLens: bufferLens,
+            bufferCount: bufferCount
+        )
+        let operation: @Sendable () async throws -> (String, String?) = {
+            let builtPrompt = try buildAttachmentPrompt(promptText: promptString, from: attachmentInputs)
+            let response = try await state.session.respond(to: builtPrompt, options: options)
+            return (response.content, responseUsageJson(response))
+        }
+        let (content, usageJson) = if let timeoutMs {
+            try AsyncWaiter.wait(session: state, timeoutMs: timeoutMs, operation)
+        } else {
+            try AsyncWaiter.wait(session: state, operation)
+        }
+        state.setLastResponseUsage(usageJson)
+        return strdup(transform(content))
+    } catch {
+        errorOut?.pointee = createGenerationErrorFromException(error)
+        return nil
+    }
+}
+
+/// Sends a prompt with attachments and blocks until the response is
 /// ready (Foundation Models 27 multimodal prompting).
 @_cdecl("fm_session_respond_with_attachments")
 public func fm_session_respond_with_attachments(
@@ -374,51 +576,128 @@ public func fm_session_respond_with_attachments(
     _ bufferCount: Int32,
     _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
 ) -> UnsafeMutablePointer<CChar>? {
+    respondWithAttachments(
+        sessionPtr: sessionPtr,
+        promptString: String(cString: prompt),
+        optionsJson: optionsJson,
+        attachmentsJson: attachmentsJson,
+        buffers: buffers,
+        bufferLens: bufferLens,
+        bufferCount: bufferCount,
+        timeoutMs: nil,
+        errorOut: errorOut
+    )
+}
+
+/// Sends a prompt with attachments and waits up to `timeoutMs` milliseconds.
+@_cdecl("fm_session_respond_with_attachments_timeout")
+public func fm_session_respond_with_attachments_timeout(
+    _ sessionPtr: UnsafeMutableRawPointer,
+    _ prompt: UnsafePointer<CChar>,
+    _ optionsJson: UnsafePointer<CChar>?,
+    _ attachmentsJson: UnsafePointer<CChar>,
+    _ buffers: UnsafePointer<UnsafePointer<UInt8>?>?,
+    _ bufferLens: UnsafePointer<UInt>?,
+    _ bufferCount: Int32,
+    _ timeoutMs: UInt64,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> UnsafeMutablePointer<CChar>? {
+    respondWithAttachments(
+        sessionPtr: sessionPtr,
+        promptString: String(cString: prompt),
+        optionsJson: optionsJson,
+        attachmentsJson: attachmentsJson,
+        buffers: buffers,
+        bufferLens: bufferLens,
+        bufferCount: bufferCount,
+        timeoutMs: timeoutMs,
+        errorOut: errorOut
+    )
+}
+
+/// Sends a prompt with attachments and returns a JSON response matching the schema.
+@_cdecl("fm_session_respond_json_with_attachments")
+public func fm_session_respond_json_with_attachments(
+    _ sessionPtr: UnsafeMutableRawPointer,
+    _ prompt: UnsafePointer<CChar>,
+    _ schemaJson: UnsafePointer<CChar>,
+    _ optionsJson: UnsafePointer<CChar>?,
+    _ attachmentsJson: UnsafePointer<CChar>,
+    _ buffers: UnsafePointer<UnsafePointer<UInt8>?>?,
+    _ bufferLens: UnsafePointer<UInt>?,
+    _ bufferCount: Int32,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> UnsafeMutablePointer<CChar>? {
+    respondWithAttachments(
+        sessionPtr: sessionPtr,
+        promptString: structuredPrompt(String(cString: prompt), schema: String(cString: schemaJson)),
+        optionsJson: optionsJson,
+        attachmentsJson: attachmentsJson,
+        buffers: buffers,
+        bufferLens: bufferLens,
+        bufferCount: bufferCount,
+        timeoutMs: nil,
+        errorOut: errorOut,
+        transform: extractJson(from:)
+    )
+}
+
+/// Streams a response for a prompt with attachments (Foundation Models 27).
+@_cdecl("fm_session_stream_with_attachments")
+public func fm_session_stream_with_attachments(
+    _ sessionPtr: UnsafeMutableRawPointer,
+    _ prompt: UnsafePointer<CChar>,
+    _ optionsJson: UnsafePointer<CChar>?,
+    _ attachmentsJson: UnsafePointer<CChar>,
+    _ buffers: UnsafePointer<UnsafePointer<UInt8>?>?,
+    _ bufferLens: UnsafePointer<UInt>?,
+    _ bufferCount: Int32,
+    _ userData: UnsafeMutableRawPointer?,
+    _ onChunk: @escaping StreamChunkCallbackFn,
+    _ onDone: @escaping StreamDoneCallbackFn,
+    _ onError: @escaping StreamErrorCallbackFn
+) {
     guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else {
-        errorOut?.pointee = createError(foundationModels27Requirement, code: .unsupportedPlatform)
-        return nil
+        foundationModels27Requirement.withCString { ptr in
+            onError(userData, FFIErrorCode.unsupportedPlatform.rawValue, ptr)
+        }
+        return
     }
 
     let state = Unmanaged<AnyObject>.fromOpaque(sessionPtr).takeUnretainedValue() as! SessionState
-    let promptString = String(cString: prompt)
     let options = parseGenerationOptions(optionsJson)
 
-    let attachmentsString = String(cString: attachmentsJson)
-    guard let attachmentsData = attachmentsString.data(using: .utf8),
-          let dtos = try? JSONDecoder().decode([AttachmentDTO].self, from: attachmentsData)
-    else {
-        errorOut?.pointee = createError("Invalid attachments JSON", code: .invalidInput)
-        return nil
-    }
-
-    let attachmentInputs: [PreparedImageAttachment]
+    let builtPrompt: Prompt
     do {
-        attachmentInputs = try prepareImageAttachments(
-            from: dtos,
+        let attachmentInputs = try decodeAttachments(
+            attachmentsJson: attachmentsJson,
             buffers: buffers,
             bufferLens: bufferLens,
             bufferCount: bufferCount
         )
+        builtPrompt = try buildAttachmentPrompt(
+            promptText: String(cString: prompt),
+            from: attachmentInputs
+        )
     } catch {
-        errorOut?.pointee = createError(error.localizedDescription, code: .invalidInput)
-        return nil
+        let (code, message) = classifyStreamError(error)
+        message.withCString { ptr in
+            onError(userData, code, ptr)
+        }
+        return
     }
 
-    do {
-        let (content, usageJson) = try AsyncWaiter.wait(session: state) {
-            let attachments = try makeImageAttachments(from: attachmentInputs)
-            let response = try await state.session.respond(options: options) {
-                promptString
-                for attachment in attachments {
-                    attachment
-                }
-            }
-            return (response.content, responseUsageJson(response))
-        }
-        state.setLastResponseUsage(usageJson)
-        return strdup(content)
-    } catch {
-        errorOut?.pointee = createGenerationErrorFromException(error)
-        return nil
+    let callbacks = StreamCallbackContext(
+        userData: userData,
+        onChunk: onChunk,
+        onDone: onDone,
+        onError: onError
+    )
+    runIncrementalTextStream(
+        state: state,
+        callbacks: callbacks,
+        queueLabel: "fm.ffi.callbacks.attachments"
+    ) {
+        state.session.streamResponse(to: builtPrompt, options: options)
     }
 }

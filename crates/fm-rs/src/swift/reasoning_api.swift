@@ -104,3 +104,52 @@ public func fm_session_respond_with_reasoning_timeout(
         errorOut: errorOut
     )
 }
+
+/// Streams a response with the Foundation Models 27 extended-reasoning context option.
+@_cdecl("fm_session_stream_with_reasoning")
+public func fm_session_stream_with_reasoning(
+    _ sessionPtr: UnsafeMutableRawPointer,
+    _ prompt: UnsafePointer<CChar>,
+    _ optionsJson: UnsafePointer<CChar>?,
+    _ reasoningLevelValue: Int32,
+    _ userData: UnsafeMutableRawPointer?,
+    _ onChunk: @escaping StreamChunkCallbackFn,
+    _ onDone: @escaping StreamDoneCallbackFn,
+    _ onError: @escaping StreamErrorCallbackFn
+) {
+    guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else {
+        "Extended reasoning requires macOS 27.0, iOS 27.0, visionOS 27.0, or later".withCString { ptr in
+            onError(userData, FFIErrorCode.unsupportedPlatform.rawValue, ptr)
+        }
+        return
+    }
+
+    guard let level = reasoningLevel(from: reasoningLevelValue) else {
+        "Reasoning level must be light, moderate, or deep".withCString { ptr in
+            onError(userData, FFIErrorCode.invalidInput.rawValue, ptr)
+        }
+        return
+    }
+
+    let state = Unmanaged<AnyObject>.fromOpaque(sessionPtr).takeUnretainedValue() as! SessionState
+    let promptString = String(cString: prompt)
+    let options = parseGenerationOptions(optionsJson)
+    let contextOptions = ContextOptions(reasoningLevel: level)
+    let callbacks = StreamCallbackContext(
+        userData: userData,
+        onChunk: onChunk,
+        onDone: onDone,
+        onError: onError
+    )
+    runIncrementalTextStream(
+        state: state,
+        callbacks: callbacks,
+        queueLabel: "fm.ffi.callbacks.reasoning"
+    ) {
+        state.session.streamResponse(
+            to: promptString,
+            options: options,
+            contextOptions: contextOptions
+        )
+    }
+}

@@ -16,6 +16,7 @@
 
 ## Requirements
 
+- Rust 1.100+ (edition 2024)
 - macOS 26+ or iOS/iPadOS 26+
 - Apple Intelligence enabled
 - Apple Silicon device
@@ -23,8 +24,8 @@
 Private Cloud Compute additionally requires macOS/iOS/iPadOS 27+, a network
 connection, and Apple's managed
 [`com.apple.developer.private-cloud-compute`](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.private-cloud-compute)
-entitlement. The crate still targets 26.0; 27-only Swift APIs are selected by
-the build SDK and guarded at runtime.
+entitlement. The crate still targets 26.0; 27.0 and 27.2+ Swift APIs are
+selected by the build SDK and guarded at runtime.
 
 ## Installation
 
@@ -64,13 +65,16 @@ fn main() -> Result<(), fm_rs::Error> {
 
 ## Key Features
 
-- Blocking and streaming responses
+- Blocking and streaming responses (including streaming with reasoning and multimodal attachments)
 - Tool calling with JSON argument schemas and tool-calling modes
-- Structured JSON output (explicit schemas or derive macro)
-- Transcript persistence, restoration, replacement, and error policy
+- Structured JSON output (explicit schemas, derive macro, and multimodal structured extraction)
+- Full `GenerationOptions` sampling (`greedy`, `top_k`, `probability_threshold` / top-p, and `seed`)
+- `SystemLanguageModel` use cases (`general`, `content_tagging`) and guardrails (`default`, `permissive_content_transformations`)
+- Model introspection: capabilities, on-device variant (`core3` / `coreAdvanced3`), supported locales/languages, and 27.2+ UTType data attachment support queries
+- Transcript persistence, restoration, replacement, error policy, and Apple Feedback Assistant attachments
 - Context usage estimates and compaction/rollover helpers
-- Model-reported context sizes and exact session token usage (27+)
-- Multimodal image attachments and built-in OCR/barcode/Spotlight tools (27+)
+- Model-reported context sizes and exact session + per-response token usage on blocking and streaming paths (27+)
+- Multimodal image attachments (with EXIF orientation), generic typed-data attachments (27.2+), and built-in OCR/barcode/Spotlight (full & compact) tools (27+)
 - Typed Foundation Models error taxonomy on blocking and streaming paths
 - Prewarming and timeout-aware respond APIs
 - Session-wide cancellation handles for blocking and streaming generation
@@ -82,9 +86,14 @@ Private Cloud Compute support is intentionally excluded from the default
 build. Per [Apple's eligibility requirements](https://developer.apple.com/private-cloud-compute/),
 PCC access requires:
 
-- Enrollment in the App Store Small Business Program
-- Fewer than two million first-time downloads across your apps
-- The managed entitlement assigned to your account and enabled for the App ID
+- Enrollment in the [App Store Small Business Program](https://developer.apple.com/app-store/small-business-program/) — **both Individual and Organization (company) Apple Developer Program accounts are eligible** (requires ≤ $1M USD annual proceeds across associated accounts; new App Store developers qualify)
+- Fewer than two million first-time downloads across your apps on the App Store (TestFlight and ad-hoc test installs do not count)
+- The managed `com.apple.developer.private-cloud-compute` entitlement assigned to your account and enabled for the App ID
+
+Note that Apple's **Siri AI Developer Preview** (introduced in 27.3 betas) is a
+separate **App Intents** surface for exposing your app's actions and entities
+to Siri, not a raw cloud LLM endpoint; `PrivateCloudComputeLanguageModel` is
+the API for calling Apple's server-side Foundation Model directly.
 
 Enable the `private-cloud-compute` feature only for applications whose
 App ID has Apple's managed entitlement:
@@ -232,22 +241,24 @@ support transcript replacement (`Session::set_transcript`) and
 
 **Legend:** ✅ Implemented · 🟡 Partial · ⏳ Deferred · ➖ Automatic · ❌ Out of scope
 
-| Foundation Models 27 API | Status |
-|--------------------------|--------|
-| Private Cloud Compute model, quota, availability | ✅ Implemented (`private-cloud-compute` feature) |
-| Extended reasoning via `ContextOptions` | ✅ Implemented (`respond_with_reasoning`, `_timeout`) |
+| Foundation Models 27 (through 27.3) API | Status |
+|-----------------------------------------|--------|
+| Private Cloud Compute model, quota, availability, capabilities, locales | ✅ Implemented (`private-cloud-compute` feature) |
+| Extended reasoning via `ContextOptions` (blocking, timeout, streaming) | ✅ Implemented (`respond_with_reasoning`, `_timeout`, `stream_response_with_reasoning`) |
 | Typed error taxonomy (`LanguageModelError`, PCC, session, model errors) | ✅ Implemented, blocking + streaming |
 | 26-era `GenerationError` bridging (macOS/iOS 26 runtimes) | ✅ Implemented — same typed errors on all runtimes |
+| `SystemLanguageModel` use cases, guardrails, variant (`core3`/`coreAdvanced3`), capabilities, locales | ✅ Implemented (`with_config`, `variant`, `capabilities`, `supports_locale`, `supported_languages`) |
+| `GenerationOptions` sampling modes (`greedy`, `top_k`, `probability_threshold`, `seed`) | ✅ Implemented |
 | `SystemLanguageModel.contextSize` / PCC `contextSize` | ✅ Implemented (`context_size`, `ContextLimit::for_model`) |
-| Exact session token usage | ✅ Implemented (`Session::usage`, `SessionUsage::delta_since`) |
-| Per-`Response` usage property | 🟡 Partial — implemented for blocking respond paths, including `respond_json_with_timeout` |
-| Python bindings parity | 🟡 Partial — typed errors, context size, usage, tool modes, attachments, system tools, and transcript controls are implemented; PCC remains Rust-only |
+| Exact session token usage & per-response usage (blocking + streaming snapshots) | ✅ Implemented (`Session::usage`, `Response::usage`, `Session::last_response_usage`, `SessionUsage::delta_since`) |
+| Python bindings parity | 🟡 Partial — typed errors, model config/capabilities/variant/locales, sampling options, context size, usage, tool modes, image & 27.2+ typed-data attachments, streaming/structured attachments, system tools, and transcript controls are implemented; PCC remains Rust-only |
 | Tool-calling modes (allowed/required/disallowed) | ✅ Implemented (`ToolCallingMode`) |
-| Multimodal image attachments | 🟡 Partial — blocking responds implemented; streaming/structured variants deferred |
-| Built-in tools: Vision OCR, barcode, Spotlight search | ✅ Implemented with Apple's default configurations |
-| Built-in tool configuration (sources, guides, delegates) | ⏳ Deferred — Swift delegate/closure hooks do not cross the C FFI |
-| Transcript replacement and error policy | ✅ Implemented |
-| Dynamic Profiles | ⏳ Deferred — Swift result-builder DSL maps poorly onto a C FFI |
+| Multimodal image attachments (with orientation) — blocking, timeout, streaming, structured JSON | ✅ Implemented (`respond_with_attachments*`, `stream_response_with_attachments`, `respond_json_with_attachments`, `respond_structured_with_attachments`) |
+| Generic UTType data attachments & type queries (27.2+) | ✅ Implemented (`Attachment::data`, `supports_data_attachment_type`, `supports_data_entry_type`) |
+| Built-in tools: Vision OCR, barcode, Spotlight search (full & compact guide) | ✅ Implemented (`SystemTool::Ocr`, `BarcodeReader`, `SpotlightSearch`, `SpotlightSearchCompact`) |
+| Built-in tool custom Swift delegates / closure stages | ⏳ Deferred — Swift delegate/closure hooks do not cross the C FFI |
+| Transcript replacement, error policy, and `LanguageModelFeedback` attachments | ✅ Implemented (`set_transcript`, `set_transcript_error_handling_policy`, `log_feedback_attachment`) |
+| Dynamic Profiles (including 27.2 `DynamicInstructionsGroup`/`onActivate`/`onDeactivate` & 27.3 `onDataEntry`) | ⏳ Deferred — Swift result-builder DSL maps poorly onto a C FFI |
 | Custom `LanguageModel` providers / executors, including Core AI and MLX adapters | ⏳ Deferred — requires Rust-side executor callbacks; architectural |
 | Foundation Models framework utilities | ⏳ Deferred with Dynamic Profiles; this is a separate Swift package |
 | Foundation Models Instruments updates | ➖ Automatic for profiled consumers; no crate API required |

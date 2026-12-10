@@ -34,6 +34,48 @@ unsafe extern "C" {
     /// check availability separately via `fm_model_availability`.
     pub fn fm_model_default(error_out: *mut SwiftPtr) -> SwiftPtr;
 
+    /// Creates a `SystemLanguageModel` with explicit use case and guardrails.
+    /// `use_case`: 0 = general, 1 = contentTagging.
+    /// `guardrails`: 0 = default, 1 = permissiveContentTransformations.
+    pub fn fm_model_system(
+        use_case: c_int,
+        guardrails: c_int,
+        error_out: *mut SwiftPtr,
+    ) -> SwiftPtr;
+
+    /// Returns model capabilities as JSON (Foundation Models 27).
+    pub fn fm_model_capabilities(model: SwiftPtr, error_out: *mut SwiftPtr) -> *mut c_char;
+
+    /// Returns the on-device `SystemLanguageModel` variant as JSON (Foundation Models 27).
+    pub fn fm_model_system_variant(model: SwiftPtr, error_out: *mut SwiftPtr) -> *mut c_char;
+
+    /// Checks whether the model supports the given locale identifier.
+    /// Returns 1 for true, 0 for false, or -1 on error.
+    pub fn fm_model_supports_locale(
+        model: SwiftPtr,
+        locale_id: *const c_char,
+        error_out: *mut SwiftPtr,
+    ) -> c_int;
+
+    /// Returns supported BCP-47 language identifiers as a JSON array.
+    pub fn fm_model_supported_languages(model: SwiftPtr, error_out: *mut SwiftPtr) -> *mut c_char;
+
+    /// Checks whether the model supports a `UTType` for data attachments (macOS/iOS 27.2+).
+    /// Returns 1 for true, 0 for false, or -1 on error.
+    pub fn fm_model_supports_data_attachment_type(
+        model: SwiftPtr,
+        uti: *const c_char,
+        error_out: *mut SwiftPtr,
+    ) -> c_int;
+
+    /// Checks whether the model supports a `UTType` for data entries (macOS/iOS 27.2+).
+    /// Returns 1 for true, 0 for false, or -1 on error.
+    pub fn fm_model_supports_data_entry_type(
+        model: SwiftPtr,
+        uti: *const c_char,
+        error_out: *mut SwiftPtr,
+    ) -> c_int;
+
     /// Creates a Foundation Models 27 `PrivateCloudComputeLanguageModel`.
     /// Returns null and sets `error_out` on pre-27 SDKs or runtimes.
     #[cfg(feature = "private-cloud-compute")]
@@ -156,6 +198,19 @@ unsafe extern "C" {
         error_out: *mut SwiftPtr,
     ) -> *mut c_char;
 
+    /// Streams a response using extended reasoning (Foundation Models 27).
+    /// `reasoning_level`: 1 = light, 2 = moderate, 3 = deep.
+    pub fn fm_session_stream_with_reasoning(
+        session: SwiftPtr,
+        prompt: *const c_char,
+        options_json: *const c_char,
+        reasoning_level: c_int,
+        user_data: *mut c_void,
+        on_chunk: ChunkCallback,
+        on_done: DoneCallback,
+        on_error: ErrorCallback,
+    );
+
     /// Starts streaming a response.
     /// Calls `on_chunk` for each text chunk, `on_done` when complete, `on_error` on failure.
     /// Tool calls are handled internally via the session's `GenericToolBridge`.
@@ -193,7 +248,7 @@ unsafe extern "C" {
         error_out: *mut SwiftPtr,
     ) -> bool;
 
-    /// Sends a prompt with image attachments (Foundation Models 27).
+    /// Sends a prompt with image or typed-data attachments (Foundation Models 27+).
     /// `attachments_json` describes each attachment; data attachments reference
     /// entries in the parallel `buffers`/`buffer_lens` arrays by index.
     pub fn fm_session_respond_with_attachments(
@@ -206,6 +261,56 @@ unsafe extern "C" {
         buffer_count: c_int,
         error_out: *mut SwiftPtr,
     ) -> *mut c_char;
+
+    /// Sends a prompt with attachments and waits up to `timeout_ms` milliseconds.
+    pub fn fm_session_respond_with_attachments_timeout(
+        session: SwiftPtr,
+        prompt: *const c_char,
+        options_json: *const c_char,
+        attachments_json: *const c_char,
+        buffers: *const *const u8,
+        buffer_lens: *const usize,
+        buffer_count: c_int,
+        timeout_ms: u64,
+        error_out: *mut SwiftPtr,
+    ) -> *mut c_char;
+
+    /// Sends a prompt with attachments and returns a JSON response matching the schema.
+    pub fn fm_session_respond_json_with_attachments(
+        session: SwiftPtr,
+        prompt: *const c_char,
+        schema_json: *const c_char,
+        options_json: *const c_char,
+        attachments_json: *const c_char,
+        buffers: *const *const u8,
+        buffer_lens: *const usize,
+        buffer_count: c_int,
+        error_out: *mut SwiftPtr,
+    ) -> *mut c_char;
+
+    /// Streams a response for a prompt with attachments (Foundation Models 27+).
+    pub fn fm_session_stream_with_attachments(
+        session: SwiftPtr,
+        prompt: *const c_char,
+        options_json: *const c_char,
+        attachments_json: *const c_char,
+        buffers: *const *const u8,
+        buffer_lens: *const usize,
+        buffer_count: c_int,
+        user_data: *mut c_void,
+        on_chunk: ChunkCallback,
+        on_done: DoneCallback,
+        on_error: ErrorCallback,
+    );
+
+    /// Logs feedback for the session and returns the serialized Feedback Assistant
+    /// attachment bytes. Caller frees the returned buffer with `fm_bytes_free`.
+    pub fn fm_session_log_feedback_attachment(
+        session: SwiftPtr,
+        request_json: *const c_char,
+        out_len: *mut usize,
+        error_out: *mut SwiftPtr,
+    ) -> *mut u8;
 
     /// Cancels an ongoing stream operation.
     pub fn fm_session_cancel(session: SwiftPtr);
@@ -284,8 +389,11 @@ unsafe extern "C" {
     pub fn fm_error_free(error: SwiftPtr);
 
     // ========================================================================
-    // String functions
+    // String & byte buffer functions
     // ========================================================================
+
+    /// Frees a byte buffer allocated by the Swift layer.
+    pub fn fm_bytes_free(ptr: *mut u8);
 
     /// Frees a string allocated by the Swift layer.
     pub fn fm_string_free(s: *mut c_char);

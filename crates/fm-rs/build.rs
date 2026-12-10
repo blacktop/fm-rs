@@ -48,6 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Built-in system tools via cross-import overlays (session_27_api.swift).
     println!("cargo:rustc-link-lib=framework=Vision");
     println!("cargo:rustc-link-lib=framework=CoreSpotlight");
+    // UTType lookup for macOS 27.2+ data attachments (session_27_2_api.swift).
+    println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
 
     // Link Swift standard libraries
     let swift_target = get_swift_target(&target)?;
@@ -137,6 +139,7 @@ fn select_swift_sources(sdk_version: Option<&str>, private_cloud_compute: bool) 
         version
     });
     let supports_27 = version.is_some_and(sdk_supports_foundation_models_27);
+    let supports_27_2 = version.is_some_and(sdk_supports_foundation_models_27_2);
     let token_usage = match version {
         Some(version) if sdk_supports_token_usage_api(version) => "src/swift/token_usage_api.swift",
         _ => "src/swift/token_usage_fallback.swift",
@@ -161,6 +164,11 @@ fn select_swift_sources(sdk_version: Option<&str>, private_cloud_compute: bool) 
     } else {
         "src/swift/session_27_fallback.swift"
     };
+    let session_27_2_source = if supports_27_2 {
+        "src/swift/session_27_2_api.swift"
+    } else {
+        "src/swift/session_27_2_fallback.swift"
+    };
     let sources = [
         "src/swift/ffi.swift",
         token_usage,
@@ -168,6 +176,7 @@ fn select_swift_sources(sdk_version: Option<&str>, private_cloud_compute: bool) 
         reasoning_source,
         generation_options_source,
         session_27_source,
+        session_27_2_source,
     ]
     .map(PathBuf::from)
     .to_vec();
@@ -191,6 +200,8 @@ fn all_swift_sources() -> Vec<PathBuf> {
         "src/swift/generation_options_legacy.swift",
         "src/swift/session_27_api.swift",
         "src/swift/session_27_fallback.swift",
+        "src/swift/session_27_2_api.swift",
+        "src/swift/session_27_2_fallback.swift",
     ]
     .map(PathBuf::from)
     .to_vec()
@@ -360,6 +371,10 @@ fn sdk_supports_token_usage_api(version: (u32, u32)) -> bool {
 
 fn sdk_supports_foundation_models_27(version: (u32, u32)) -> bool {
     sdk_version_is_at_least(version, 27, 0)
+}
+
+fn sdk_supports_foundation_models_27_2(version: (u32, u32)) -> bool {
+    sdk_version_is_at_least(version, 27, 2)
 }
 
 fn parse_sdk_version(version: &str) -> Option<(u32, u32)> {

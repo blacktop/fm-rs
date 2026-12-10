@@ -87,8 +87,6 @@ jobs:
     runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: '26.0'
-      # rust-lang/rust#157750: avoid malformed stripped Mach-O string tables.
-      CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - uses: actions/checkout@v6
 
@@ -111,7 +109,7 @@ jobs:
         with:
           working-directory: bindings/python
           args: --release --out dist
-          maturin-version: '1.11.5'
+          maturin-version: '1.16.0'
 
       - name: Test wheel installation
         run: |

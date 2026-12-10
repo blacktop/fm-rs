@@ -1,6 +1,7 @@
 //! `SystemLanguageModel`, `TokenUsage`, and `ModelAvailability` types.
 
 use std::ffi::{CStr, CString};
+use std::mem::DropGuard;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 #[cfg(feature = "private-cloud-compute")]
@@ -70,6 +71,87 @@ mod private {
     pub trait Sealed {}
 }
 
+/// Use case for configuring an on-device [`SystemLanguageModel`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SystemModelUseCase {
+    /// General-purpose text generation, summarization, and tool calling.
+    #[default]
+    General,
+    /// Specialized model tuned for content tagging and classification.
+    ContentTagging,
+}
+
+impl SystemModelUseCase {
+    fn as_ffi_code(self) -> std::ffi::c_int {
+        match self {
+            Self::General => 0,
+            Self::ContentTagging => 1,
+        }
+    }
+}
+
+/// Safety guardrails mode for [`SystemLanguageModel`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Guardrails {
+    /// Apple's default safety guardrails.
+    #[default]
+    Default,
+    /// Relaxed guardrails for content-transformation tasks (e.g. translating,
+    /// proofreading, or summarizing user-supplied text).
+    PermissiveContentTransformations,
+}
+
+impl Guardrails {
+    fn as_ffi_code(self) -> std::ffi::c_int {
+        match self {
+            Self::Default => 0,
+            Self::PermissiveContentTransformations => 1,
+        }
+    }
+}
+
+/// Capabilities reported by a Foundation Models 27+ [`LanguageModel`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors Apple's four independent LanguageModelCapabilities.Capability flags"
+)]
+pub struct ModelCapabilities {
+    /// Whether the model accepts image attachments.
+    pub vision: bool,
+    /// Whether the model supports guided / structured generation.
+    pub guided_generation: bool,
+    /// Whether the model supports extended reasoning via [`crate::ReasoningLevel`].
+    pub reasoning: bool,
+    /// Whether the model supports tool calling.
+    pub tool_calling: bool,
+}
+
+/// Known variants of the on-device [`SystemLanguageModel`] (Foundation Models 27+).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelVariantKind {
+    /// Apple Foundation Model 3 Core.
+    Core3,
+    /// Apple Foundation Model 3 Core Advanced.
+    CoreAdvanced3,
+    /// A newer variant not recognized by this crate version.
+    Unknown,
+}
+
+/// Variant metadata for the on-device [`SystemLanguageModel`] (Foundation Models 27+).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelVariant {
+    /// Human-readable display name reported by the framework.
+    pub display_name: String,
+    /// Structured variant identifier.
+    pub kind: ModelVariantKind,
+}
+
 /// A Foundation Models implementation that can create a [`crate::Session`].
 ///
 /// This sealed abstraction supports both the on-device model and model types
@@ -116,6 +198,63 @@ pub trait LanguageModel: private::Sealed + Send + Sync {
         u64::try_from(size).map_err(|_| {
             Error::InternalError(format!("Context size returned invalid value {size}"))
         })
+    }
+
+    /// Returns the capabilities advertised by this model (Foundation Models 27+).
+    fn capabilities(&self) -> Result<ModelCapabilities> {
+        let mut error: SwiftPtr = ptr::null_mut();
+        let json_ptr = unsafe { ffi::fm_model_capabilities(self.raw_model_ptr(), &raw mut error) };
+        let json = unsafe { take_swift_json(json_ptr, error, "Model capabilities") }?;
+        model_capabilities_from_json(&json)
+    }
+
+    /// Checks whether the model supports the given locale identifier (e.g. `"en_US"`, `"ja_JP"`).
+    ///
+    /// On [`SystemLanguageModel`] this runs locally; on Private Cloud Compute it
+    /// may perform a network query.
+    fn supports_locale(&self, locale_identifier: &str) -> Result<bool> {
+        query_model_bool(
+            self.raw_model_ptr(),
+            locale_identifier,
+            "supports_locale",
+            ffi::fm_model_supports_locale,
+        )
+    }
+
+    /// Returns the sorted BCP-47 language identifiers supported by this model.
+    fn supported_languages(&self) -> Result<Vec<String>> {
+        let mut error: SwiftPtr = ptr::null_mut();
+        let json_ptr =
+            unsafe { ffi::fm_model_supported_languages(self.raw_model_ptr(), &raw mut error) };
+        let json = unsafe { take_swift_json(json_ptr, error, "Supported languages") }?;
+        serde_json::from_str(&json).map_err(|error| {
+            Error::InternalError(format!("Invalid supported languages JSON: {error}"))
+        })
+    }
+
+    /// Checks whether the model supports attaching raw data of the given Uniform
+    /// Type Identifier (e.g. `"public.plain-text"`, `"com.adobe.pdf"`).
+    ///
+    /// Requires building with the macOS/iOS 27.2 SDK and running on 27.2+;
+    /// older SDKs or runtimes return [`Error::UnsupportedPlatform`].
+    fn supports_data_attachment_type(&self, uti: &str) -> Result<bool> {
+        query_model_bool(
+            self.raw_model_ptr(),
+            uti,
+            "supports_data_attachment_type",
+            ffi::fm_model_supports_data_attachment_type,
+        )
+    }
+
+    /// Checks whether the model supports transcript data entries of the given
+    /// Uniform Type Identifier (macOS/iOS 27.2+).
+    fn supports_data_entry_type(&self, uti: &str) -> Result<bool> {
+        query_model_bool(
+            self.raw_model_ptr(),
+            uti,
+            "supports_data_entry_type",
+            ffi::fm_model_supports_data_entry_type,
+        )
     }
 }
 
@@ -203,6 +342,21 @@ impl SystemLanguageModel {
         ModelHandle::from_ffi(ptr, error, "SystemLanguageModel").map(|handle| Self { handle })
     }
 
+    /// Creates a system language model configured with an explicit
+    /// [`SystemModelUseCase`] and [`Guardrails`] mode.
+    pub fn with_config(use_case: SystemModelUseCase, guardrails: Guardrails) -> Result<Self> {
+        let mut error: SwiftPtr = ptr::null_mut();
+        let ptr = unsafe {
+            ffi::fm_model_system(
+                use_case.as_ffi_code(),
+                guardrails.as_ffi_code(),
+                &raw mut error,
+            )
+        };
+
+        ModelHandle::from_ffi(ptr, error, "SystemLanguageModel").map(|handle| Self { handle })
+    }
+
     /// Returns a raw pointer to the underlying Swift object.
     ///
     /// This is used internally for FFI calls.
@@ -236,6 +390,41 @@ impl SystemLanguageModel {
     /// system reports the back-deployed default of 4096 tokens.
     pub fn context_size(&self) -> Result<u64> {
         LanguageModel::context_size(self)
+    }
+
+    /// Returns the capabilities advertised by this model (Foundation Models 27+).
+    pub fn capabilities(&self) -> Result<ModelCapabilities> {
+        LanguageModel::capabilities(self)
+    }
+
+    /// Returns the active on-device model variant (Foundation Models 27+).
+    pub fn variant(&self) -> Result<ModelVariant> {
+        let mut error: SwiftPtr = ptr::null_mut();
+        let json_ptr = unsafe { ffi::fm_model_system_variant(self.as_ptr(), &raw mut error) };
+        let json = unsafe { take_swift_json(json_ptr, error, "Model variant") }?;
+        model_variant_from_json(&json)
+    }
+
+    /// Checks whether the on-device model supports the given locale identifier.
+    pub fn supports_locale(&self, locale_identifier: &str) -> Result<bool> {
+        LanguageModel::supports_locale(self, locale_identifier)
+    }
+
+    /// Returns the sorted BCP-47 language identifiers supported by the on-device model.
+    pub fn supported_languages(&self) -> Result<Vec<String>> {
+        LanguageModel::supported_languages(self)
+    }
+
+    /// Checks whether the on-device model supports raw data attachments of the
+    /// given `UTType` (macOS/iOS 27.2+).
+    pub fn supports_data_attachment_type(&self, uti: &str) -> Result<bool> {
+        LanguageModel::supports_data_attachment_type(self, uti)
+    }
+
+    /// Checks whether the on-device model supports transcript data entries of
+    /// the given `UTType` (macOS/iOS 27.2+).
+    pub fn supports_data_entry_type(&self, uti: &str) -> Result<bool> {
+        LanguageModel::supports_data_entry_type(self, uti)
     }
 
     /// Returns token usage for a prompt.
@@ -381,23 +570,7 @@ impl PrivateCloudComputeLanguageModel {
     pub fn quota_usage(&self) -> Result<QuotaUsage> {
         let mut error: SwiftPtr = ptr::null_mut();
         let json_ptr = unsafe { ffi::fm_model_pcc_quota_usage(self.as_ptr(), &raw mut error) };
-
-        if !error.is_null() {
-            return Err(error_from_swift(error));
-        }
-
-        if json_ptr.is_null() {
-            return Err(Error::InternalError(
-                "Quota usage returned null without an error".to_string(),
-            ));
-        }
-
-        let json = unsafe {
-            let json = CStr::from_ptr(json_ptr).to_string_lossy().into_owned();
-            ffi::fm_string_free(json_ptr);
-            json
-        };
-
+        let json = unsafe { take_swift_json(json_ptr, error, "Quota usage") }?;
         quota_usage_from_json(&json)
     }
 
@@ -407,6 +580,33 @@ impl PrivateCloudComputeLanguageModel {
     /// [`Error::NetworkFailure`] or [`Error::ServiceUnavailable`].
     pub fn context_size(&self) -> Result<u64> {
         LanguageModel::context_size(self)
+    }
+
+    /// Returns the capabilities advertised by the PCC model (Foundation Models 27+).
+    pub fn capabilities(&self) -> Result<ModelCapabilities> {
+        LanguageModel::capabilities(self)
+    }
+
+    /// Checks whether the PCC model supports the given locale identifier.
+    pub fn supports_locale(&self, locale_identifier: &str) -> Result<bool> {
+        LanguageModel::supports_locale(self, locale_identifier)
+    }
+
+    /// Returns the sorted BCP-47 language identifiers supported by the PCC model.
+    pub fn supported_languages(&self) -> Result<Vec<String>> {
+        LanguageModel::supported_languages(self)
+    }
+
+    /// Checks whether the PCC model supports raw data attachments of the given
+    /// `UTType` (macOS/iOS 27.2+).
+    pub fn supports_data_attachment_type(&self, uti: &str) -> Result<bool> {
+        LanguageModel::supports_data_attachment_type(self, uti)
+    }
+
+    /// Checks whether the PCC model supports transcript data entries of the
+    /// given `UTType` (macOS/iOS 27.2+).
+    pub fn supports_data_entry_type(&self, uti: &str) -> Result<bool> {
+        LanguageModel::supports_data_entry_type(self, uti)
     }
 
     pub(crate) fn as_ptr(&self) -> SwiftPtr {
@@ -516,6 +716,76 @@ fn unix_seconds_to_system_time(seconds: f64) -> Option<SystemTime> {
     }
 }
 
+fn query_model_bool(
+    model_ptr: SwiftPtr,
+    arg: &str,
+    api_name: &str,
+    ffi_fn: unsafe extern "C" fn(
+        SwiftPtr,
+        *const std::ffi::c_char,
+        *mut SwiftPtr,
+    ) -> std::ffi::c_int,
+) -> Result<bool> {
+    let arg_c = CString::new(arg)?;
+    let mut error: SwiftPtr = ptr::null_mut();
+    let code = unsafe { ffi_fn(model_ptr, arg_c.as_ptr(), &raw mut error) };
+    if !error.is_null() {
+        return Err(error_from_swift(error));
+    }
+    match code {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(Error::InternalError(format!(
+            "{api_name} returned unexpected boolean code {other}"
+        ))),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors Apple's four independent LanguageModelCapabilities.Capability flags"
+)]
+struct ModelCapabilitiesDto {
+    vision: bool,
+    guided_generation: bool,
+    reasoning: bool,
+    tool_calling: bool,
+}
+
+fn model_capabilities_from_json(json: &str) -> Result<ModelCapabilities> {
+    let dto: ModelCapabilitiesDto = serde_json::from_str(json)
+        .map_err(|error| Error::InternalError(format!("Invalid capabilities JSON: {error}")))?;
+    Ok(ModelCapabilities {
+        vision: dto.vision,
+        guided_generation: dto.guided_generation,
+        reasoning: dto.reasoning,
+        tool_calling: dto.tool_calling,
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelVariantDto {
+    display_name: String,
+    kind: String,
+}
+
+fn model_variant_from_json(json: &str) -> Result<ModelVariant> {
+    let dto: ModelVariantDto = serde_json::from_str(json)
+        .map_err(|error| Error::InternalError(format!("Invalid model variant JSON: {error}")))?;
+    let kind = match dto.kind.as_str() {
+        "core3" => ModelVariantKind::Core3,
+        "coreAdvanced3" => ModelVariantKind::CoreAdvanced3,
+        _ => ModelVariantKind::Unknown,
+    };
+    Ok(ModelVariant {
+        display_name: dto.display_name,
+        kind,
+    })
+}
+
 fn token_usage_from_raw(token_count: i64) -> Result<TokenUsage> {
     if token_count < 0 {
         return Err(Error::InternalError(
@@ -532,21 +802,48 @@ fn token_usage_from_raw(token_count: i64) -> Result<TokenUsage> {
     })
 }
 
-/// Copies and frees a Swift-allocated (`strdup`) error string, or returns
+/// Copies and frees a Swift-allocated (`strdup`) C string lossily, returning
 /// `None` for a null pointer.
 ///
 /// # Safety
 ///
 /// `ptr` must be null or a `strdup` allocation owned by the caller.
-unsafe fn take_error_string(ptr: *mut std::ffi::c_char) -> Option<String> {
+pub(crate) unsafe fn take_swift_string_lossy(ptr: *mut std::ffi::c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    let value = unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned();
-    unsafe { ffi::fm_string_free(ptr) };
-    Some(value)
+    let ptr = DropGuard::new(ptr, |p| {
+        // SAFETY: `p` is a non-null `strdup` allocation owned by the caller.
+        unsafe { ffi::fm_string_free(p) };
+    });
+    // SAFETY: `*ptr` is a valid, NUL-terminated C string until `ptr` drops.
+    Some(
+        unsafe { CStr::from_ptr(*ptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Unwraps a Swift-allocated JSON string FFI result (`*mut c_char` + error).
+///
+/// # Safety
+///
+/// `ptr` must be null or a caller-owned `strdup` allocation freeable with `fm_string_free`.
+pub(crate) unsafe fn take_swift_json(
+    ptr: *mut std::ffi::c_char,
+    error: SwiftPtr,
+    label: &str,
+) -> Result<String> {
+    if !error.is_null() {
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is a non-null caller-owned `strdup` allocation.
+            unsafe { ffi::fm_string_free(ptr) };
+        }
+        return Err(error_from_swift(error));
+    }
+    // SAFETY: caller guarantees `ptr` is null or a caller-owned `strdup` allocation.
+    unsafe { take_swift_string_lossy(ptr) }
+        .ok_or_else(|| Error::InternalError(format!("{label} returned null without an error")))
 }
 
 /// Converts a Swift error pointer to a Rust Error.
@@ -557,20 +854,23 @@ pub(crate) fn error_from_swift(error: SwiftPtr) -> Error {
         );
     }
 
-    let code = unsafe { ffi::fm_error_code(error) };
+    let error = DropGuard::new(error, |p| {
+        // SAFETY: `p` is a non-null retained Swift error handle owned by the caller.
+        unsafe { ffi::fm_error_free(p) };
+    });
 
-    let message = unsafe { take_error_string(ffi::fm_error_message(error)) }
+    let code = unsafe { ffi::fm_error_code(*error) };
+
+    let message = unsafe { take_swift_string_lossy(ffi::fm_error_message(*error)) }
         .unwrap_or_else(|| "Error message unavailable (null pointer from Swift)".to_string());
 
     // Extract tool context if this is a tool error
-    let tool_name = unsafe { take_error_string(ffi::fm_error_tool_name(error)) };
+    let tool_name = unsafe { take_swift_string_lossy(ffi::fm_error_tool_name(*error)) };
 
-    let tool_arguments = unsafe { take_error_string(ffi::fm_error_tool_arguments(error)) }
+    let tool_arguments = unsafe { take_swift_string_lossy(ffi::fm_error_tool_arguments(*error)) }
         .and_then(|json_str| serde_json::from_str(&json_str).ok());
 
-    unsafe {
-        ffi::fm_error_free(error);
-    }
+    drop(error);
 
     if let ffi::ErrorCode::ToolError = ffi::ErrorCode::from(code) {
         // Construct ToolCallError with context if available
@@ -629,7 +929,10 @@ mod tests {
 
     use crate::error::Error;
     use crate::ffi::{AvailabilityCode, ErrorCode};
-    use crate::model::{ModelAvailability, error_from_parts, token_usage_from_raw};
+    use crate::model::{
+        ModelAvailability, ModelCapabilities, ModelVariantKind, error_from_parts,
+        model_capabilities_from_json, model_variant_from_json, token_usage_from_raw,
+    };
     #[cfg(feature = "private-cloud-compute")]
     use crate::model::{QuotaStatus, quota_usage_from_json, unix_seconds_to_system_time};
 
@@ -720,5 +1023,40 @@ mod tests {
             ModelAvailability::from(AvailabilityCode::PrivateCloudComputeSystemNotReady),
             ModelAvailability::PrivateCloudComputeSystemNotReady
         );
+    }
+
+    #[test]
+    fn model_capabilities_json_parses() {
+        let caps = model_capabilities_from_json(
+            r#"{"vision":true,"guidedGeneration":true,"reasoning":false,"toolCalling":true}"#,
+        )
+        .expect("capabilities JSON should parse");
+        assert_eq!(
+            caps,
+            ModelCapabilities {
+                vision: true,
+                guided_generation: true,
+                reasoning: false,
+                tool_calling: true,
+            }
+        );
+    }
+
+    #[test]
+    fn model_variant_json_parses_known_and_unknown_kinds() {
+        let core = model_variant_from_json(r#"{"displayName":"AFM 3 Core","kind":"core3"}"#)
+            .expect("core3 variant should parse");
+        assert_eq!(core.display_name, "AFM 3 Core");
+        assert_eq!(core.kind, ModelVariantKind::Core3);
+
+        let advanced = model_variant_from_json(
+            r#"{"displayName":"AFM 3 Core Advanced","kind":"coreAdvanced3"}"#,
+        )
+        .expect("coreAdvanced3 variant should parse");
+        assert_eq!(advanced.kind, ModelVariantKind::CoreAdvanced3);
+
+        let future = model_variant_from_json(r#"{"displayName":"AFM 4","kind":"core4"}"#)
+            .expect("future variant should map to Unknown");
+        assert_eq!(future.kind, ModelVariantKind::Unknown);
     }
 }

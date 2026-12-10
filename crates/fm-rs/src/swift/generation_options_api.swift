@@ -2,13 +2,13 @@ import FoundationModels
 
 /// Creates generation options with the nondeprecated Xcode 27 spelling.
 func makeGenerationOptions(
-    sampling: String?,
+    samplingMode: GenerationOptions.SamplingMode?,
     temperature: Double?,
     maximumResponseTokens: UInt32?,
     toolCallingMode: String?
 ) -> GenerationOptions {
     var options = GenerationOptions(
-        samplingMode: sampling == "greedy" ? .greedy : nil,
+        samplingMode: samplingMode,
         temperature: temperature,
         maximumResponseTokens: maximumResponseTokens.map(Int.init)
     )

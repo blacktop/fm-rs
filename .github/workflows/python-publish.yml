@@ -16,7 +16,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # Pin maturin version for reproducible builds
-  MATURIN_VERSION: '1.11.5'
+  MATURIN_VERSION: '1.16.0'
 
 jobs:
   # Verify the tag matches pyproject.toml version
@@ -67,8 +67,6 @@ jobs:
     runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: '26.0'
-      # rust-lang/rust#157750: avoid malformed stripped Mach-O string tables.
-      CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - uses: actions/checkout@v6
 

@@ -72,7 +72,7 @@ fn test_simple_prompt() {
         .respond("Say 'Hello, world!' and nothing else.", &options)
         .expect("Failed to get response");
 
-    assert!(!response.content().is_empty());
+    assert_ne!(response.content(), "");
     println!("Response: {}", response.content());
 }
 
@@ -98,7 +98,7 @@ fn test_custom_generation_options() {
         .respond("Write two words.", &options)
         .expect("Failed to get response");
 
-    assert!(!response.content().is_empty());
+    assert_ne!(response.content(), "");
     println!("Response: {}", response.content());
 }
 
@@ -347,7 +347,7 @@ fn test_response_methods() {
 #[test]
 fn test_error_display() {
     let err = Error::ModelNotAvailable;
-    assert!(!err.to_string().is_empty());
+    assert_ne!(err.to_string(), "");
 
     let err = Error::InvalidInput("test".to_string());
     assert!(err.to_string().contains("test"));
@@ -847,4 +847,98 @@ fn test_stream_json() {
     // The final accumulated content should be valid JSON
     let full_content: String = chunks.join("");
     println!("Streamed JSON: {full_content}");
+}
+
+#[test]
+#[ignore = "Requires Apple Intelligence and the macOS 27.2+ runtime"]
+fn test_macos_27_3_model_introspection_and_config() {
+    use fm_rs::{Guardrails, SystemModelUseCase};
+
+    let model = SystemLanguageModel::with_config(
+        SystemModelUseCase::General,
+        Guardrails::PermissiveContentTransformations,
+    )
+    .expect("Failed to create configured SystemLanguageModel");
+
+    if !model.is_available() {
+        println!("Skipping test: Model not available");
+        return;
+    }
+
+    let caps = model.capabilities().expect("capabilities() should succeed");
+    println!("Capabilities: {caps:?}");
+    assert!(caps.tool_calling, "on-device AFM 3 supports tool calling");
+
+    let variant = model.variant().expect("variant() should succeed");
+    println!("Variant: {variant:?}");
+    assert_ne!(variant.display_name, "");
+
+    assert!(
+        model
+            .supports_locale("en_US")
+            .expect("supports_locale should succeed"),
+        "en_US should be supported"
+    );
+    let languages = model
+        .supported_languages()
+        .expect("supported_languages should succeed");
+    println!("Supported languages ({}): {:?}", languages.len(), languages);
+    assert_ne!(languages.len(), 0);
+
+    let supports_text = model
+        .supports_data_attachment_type("public.plain-text")
+        .expect("supports_data_attachment_type should succeed on macOS 27.2+");
+    let supports_entry = model
+        .supports_data_entry_type("public.plain-text")
+        .expect("supports_data_entry_type should succeed on macOS 27.2+");
+    println!(
+        "supports_data_attachment_type(public.plain-text) = {supports_text}, entry = {supports_entry}"
+    );
+}
+
+#[test]
+#[ignore = "Requires Apple Intelligence and the macOS 27 runtime"]
+fn test_sampling_seed_stream_usage_and_feedback() {
+    use fm_rs::{FeedbackIssue, FeedbackIssueCategory, FeedbackSentiment};
+
+    let model = SystemLanguageModel::new().expect("Failed to create model");
+    if !model.is_available() {
+        println!("Skipping test: Model not available");
+        return;
+    }
+
+    let session = Session::with_instructions(&model, "Reply in one short sentence.")
+        .expect("Failed to create session");
+
+    let options = GenerationOptions::builder()
+        .top_k(20)
+        .seed(42)
+        .max_response_tokens(64)
+        .build();
+
+    let mut collected = String::new();
+    session
+        .stream_response("Name one planet in our solar system.", &options, |chunk| {
+            collected.push_str(chunk);
+        })
+        .expect("Streaming with top_k and seed should succeed");
+
+    assert_ne!(collected, "");
+    let stream_usage = session
+        .last_response_usage()
+        .expect("macOS 27 streaming should record last_response_usage");
+    println!("Streamed: {collected:?}, usage={stream_usage:?}");
+    assert!(stream_usage.output_tokens > 0);
+
+    let feedback_bytes = session
+        .log_feedback_attachment(
+            Some(FeedbackSentiment::Positive),
+            &[FeedbackIssue::with_explanation(
+                FeedbackIssueCategory::TooVerbose,
+                "smoke test",
+            )],
+            Some("Mars."),
+        )
+        .expect("log_feedback_attachment should succeed");
+    assert_ne!(feedback_bytes.len(), 0);
 }

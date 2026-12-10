@@ -479,7 +479,7 @@ mod tests {
     fn test_chunk_text() {
         let text = "Line one\nLine two\nLine three";
         let chunks = chunk_text(text, 2, 4);
-        assert!(!chunks.is_empty());
+        assert_ne!(chunks.len(), 0);
     }
 
     #[test]

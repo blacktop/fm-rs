@@ -99,7 +99,22 @@ private func makePrivateCloudComputeLanguageModelBox() -> LanguageModelBox {
             try AsyncWaiter.wait {
                 Int64(try await model.contextSize)
             }
-        }
+        },
+        capabilitiesJson: { languageModelCapabilitiesJson(model) },
+        supportsLocale: { identifier in
+            try AsyncWaiter.wait {
+                try await model.supportsLocale(Locale(identifier: identifier))
+            }
+        },
+        supportedLanguagesJson: {
+            let identifiers = try AsyncWaiter.wait {
+                let languages = try await model.supportedLanguages
+                return languages.map { $0.minimalIdentifier }.sorted()
+            }
+            return encodeStringArrayJson(identifiers)
+        },
+        supportsDataAttachmentType: languageModelSupportsDataAttachmentTypeHandler(model),
+        supportsDataEntryType: languageModelSupportsDataEntryTypeHandler(model)
     )
 }
 

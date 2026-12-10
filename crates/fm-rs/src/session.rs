@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::mem::DropGuard;
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,7 +12,9 @@ use std::time::Duration;
 use crate::context::{ContextLimit, ContextUsage, context_usage_from_transcript};
 use crate::error::{Error, Result};
 use crate::ffi::{self, SwiftPtr};
-use crate::model::{LanguageModel, error_from_parts, error_from_swift};
+use crate::model::{
+    LanguageModel, error_from_parts, error_from_swift, take_swift_json, take_swift_string_lossy,
+};
 use crate::options::{GenerationOptions, ReasoningLevel};
 use crate::tool::{Tool, ToolResult, tools_to_json};
 
@@ -160,8 +163,11 @@ pub enum SystemTool {
     /// Label attachments with [`Attachment::with_label`] and reference the
     /// label in the prompt (see the enum-level example).
     BarcodeReader,
-    /// Core Spotlight semantic search over the device index.
+    /// Core Spotlight semantic search over the device index (complete structured guide).
     SpotlightSearch,
+    /// Core Spotlight semantic search using Apple's compact guide format to
+    /// reduce tool-schema token consumption on smaller context windows.
+    SpotlightSearchCompact,
 }
 
 impl SystemTool {
@@ -170,6 +176,7 @@ impl SystemTool {
             SystemTool::Ocr => "ocr",
             SystemTool::BarcodeReader => "barcodeReader",
             SystemTool::SpotlightSearch => "spotlightSearch",
+            SystemTool::SpotlightSearchCompact => "spotlightSearchCompact",
         }
     }
 }
@@ -341,7 +348,9 @@ impl Session {
         let tools_ptr = tools_json.as_ref().map_or(ptr::null(), |s| s.as_ptr());
 
         // Transfer one strong reference to Swift's ToolDispatcher, which
-        // reclaims it in deinit via fm_rust_tool_data_free.
+        // reclaims it in deinit via fm_rust_tool_data_free. Guard it with
+        // DropGuard so any error or panic before Swift takes ownership
+        // reclaims the Arc automatically.
         let user_data = if tools.is_empty() {
             ptr::null_mut()
         } else {
@@ -349,6 +358,15 @@ impl Session {
                 tools: Mutex::new(tool_map),
             })) as *mut c_void
         };
+        let user_data_guard = DropGuard::new(user_data, |ptr| {
+            if !ptr.is_null() {
+                // SAFETY: `ptr` came from `Arc::into_raw` above and Swift did
+                // not take ownership because `fm_session_create` failed.
+                unsafe {
+                    drop(Arc::from_raw(ptr as *const ToolCallbackData));
+                }
+            }
+        });
 
         let mut error: SwiftPtr = ptr::null_mut();
 
@@ -358,31 +376,105 @@ impl Session {
                 instructions_ptr,
                 tools_ptr,
                 system_tools_ptr,
-                user_data,
+                *user_data_guard,
                 session_tool_callback,
                 &raw mut error,
             )
         };
 
         if !error.is_null() {
-            // Clean up leaked Arc if we allocated it
-            if !user_data.is_null() {
-                let _ = unsafe { Arc::from_raw(user_data as *const ToolCallbackData) };
-            }
             return Err(error_from_swift(error));
         }
 
-        NonNull::new(ptr).map(|ptr| Self { ptr }).ok_or_else(|| {
-            // Clean up leaked Arc if we allocated it
-            if !user_data.is_null() {
-                let _ = unsafe { Arc::from_raw(user_data as *const ToolCallbackData) };
-            }
+        let ptr = NonNull::new(ptr).ok_or_else(|| {
             Error::InternalError(
                 "Session creation returned null without error. \
                  Check model availability and instructions validity."
                     .to_string(),
             )
-        })
+        })?;
+        // Swift's ToolDispatcher now owns the Arc clone and will free it in deinit.
+        DropGuard::dismiss(user_data_guard);
+        Ok(Self { ptr })
+    }
+
+    /// Unwraps a Swift generation string response (`*mut c_char` + error pointer).
+    ///
+    /// # Safety
+    ///
+    /// `response_ptr` must be null or a caller-owned `strdup` allocation.
+    unsafe fn finish_generation_string(
+        response_ptr: *mut c_char,
+        error: SwiftPtr,
+        label: &str,
+    ) -> Result<String> {
+        if !error.is_null() {
+            if !response_ptr.is_null() {
+                // SAFETY: `response_ptr` is a non-null caller-owned `strdup` allocation.
+                unsafe { ffi::fm_string_free(response_ptr) };
+            }
+            return Err(error_from_swift(error));
+        }
+
+        if response_ptr.is_null() {
+            return Err(Error::GenerationError(format!("Received null {label}")));
+        }
+
+        // SAFETY: `response_ptr` is non-null and caller-owned.
+        unsafe {
+            take_swift_string(response_ptr, |e| {
+                Error::GenerationError(format!("Invalid UTF-8 in {label}: {e}"))
+            })
+        }
+    }
+
+    /// Unwraps a Swift response string and attaches the latest response usage.
+    ///
+    /// # Safety
+    ///
+    /// `response_ptr` must be null or a caller-owned `strdup` allocation.
+    unsafe fn finish_response(
+        &self,
+        response_ptr: *mut c_char,
+        error: SwiftPtr,
+        label: &str,
+    ) -> Result<Response> {
+        // SAFETY: forwarded from caller.
+        let content = unsafe { Self::finish_generation_string(response_ptr, error, label) }?;
+        Ok(Response::with_usage(
+            content,
+            self.fetch_last_response_usage(),
+        ))
+    }
+
+    /// Runs a synchronous Swift streaming call with guarded `StreamState`.
+    fn run_stream<F>(&self, on_chunk: F, invoke: impl FnOnce(*mut c_void)) -> Result<()>
+    where
+        F: FnMut(&str) + Send,
+    {
+        let state = Box::new(StreamState {
+            session_ptr: self.ptr,
+            on_chunk: Mutex::new(Box::new(on_chunk)),
+            error: Mutex::new(None),
+        });
+        let state_ptr = Box::into_raw(state).cast::<c_void>();
+        let state_guard = DropGuard::new(state_ptr, |ptr| {
+            // SAFETY: `ptr` came from `Box::into_raw` above and Swift has returned.
+            unsafe {
+                drop(Box::from_raw(ptr.cast::<StreamState>()));
+            }
+        });
+
+        invoke(*state_guard);
+
+        let state_ptr = DropGuard::dismiss(state_guard);
+        let state = unsafe { Box::from_raw(state_ptr.cast::<StreamState>()) };
+        let error = state.error.lock().map_err(|_| Error::PoisonError)?;
+        if let Some((code, message)) = error.as_ref() {
+            return Err(error_from_parts(*code, message.clone()));
+        }
+
+        Ok(())
     }
 
     /// Sends a prompt and waits for the complete response.
@@ -390,9 +482,7 @@ impl Session {
     /// This method blocks until the model finishes generating.
     pub fn respond(&self, prompt: &str, options: &GenerationOptions) -> Result<Response> {
         let prompt_c = CString::new(prompt)?;
-        let options_json = options.to_json();
-        let options_c = CString::new(options_json)?;
-
+        let options_c = CString::new(options.to_json())?;
         let mut error: SwiftPtr = ptr::null_mut();
 
         let response_ptr = unsafe {
@@ -404,24 +494,7 @@ impl Session {
             )
         };
 
-        if !error.is_null() {
-            return Err(error_from_swift(error));
-        }
-
-        if response_ptr.is_null() {
-            return Err(Error::GenerationError("Received null response".to_string()));
-        }
-
-        let content = unsafe {
-            take_swift_string(response_ptr, |e| {
-                Error::GenerationError(format!("Invalid UTF-8 in response: {e}"))
-            })
-        }?;
-
-        Ok(Response::with_usage(
-            content,
-            self.fetch_last_response_usage(),
-        ))
+        unsafe { self.finish_response(response_ptr, error, "response") }
     }
 
     /// Sends a prompt with Foundation Models 27 extended reasoning.
@@ -450,26 +523,7 @@ impl Session {
             )
         };
 
-        if !error.is_null() {
-            return Err(error_from_swift(error));
-        }
-
-        if response_ptr.is_null() {
-            return Err(Error::GenerationError(
-                "Received null reasoning response".to_string(),
-            ));
-        }
-
-        let content = unsafe {
-            take_swift_string(response_ptr, |error| {
-                Error::GenerationError(format!("Invalid UTF-8 in reasoning response: {error}"))
-            })
-        }?;
-
-        Ok(Response::with_usage(
-            content,
-            self.fetch_last_response_usage(),
-        ))
+        unsafe { self.finish_response(response_ptr, error, "reasoning response") }
     }
 
     /// Sends a prompt with extended reasoning and waits up to `timeout`.
@@ -510,26 +564,40 @@ impl Session {
             )
         };
 
-        if !error.is_null() {
-            return Err(error_from_swift(error));
-        }
+        unsafe { self.finish_response(response_ptr, error, "reasoning response") }
+    }
 
-        if response_ptr.is_null() {
-            return Err(Error::GenerationError(
-                "Received null reasoning response".to_string(),
-            ));
-        }
+    /// Sends a prompt with extended reasoning and streams incremental text deltas
+    /// (Foundation Models 27+).
+    ///
+    /// On an older build SDK or runtime, this returns [`Error::UnsupportedPlatform`].
+    /// After completion, [`last_response_usage`](Self::last_response_usage) exposes
+    /// the per-response token usage reported by the stream snapshots.
+    pub fn stream_response_with_reasoning<F>(
+        &self,
+        prompt: &str,
+        options: &GenerationOptions,
+        reasoning_level: ReasoningLevel,
+        on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str) + Send,
+    {
+        let prompt_c = CString::new(prompt)?;
+        let options_c = CString::new(options.to_json())?;
 
-        let content = unsafe {
-            take_swift_string(response_ptr, |error| {
-                Error::GenerationError(format!("Invalid UTF-8 in reasoning response: {error}"))
-            })
-        }?;
-
-        Ok(Response::with_usage(
-            content,
-            self.fetch_last_response_usage(),
-        ))
+        self.run_stream(on_chunk, |state_ptr| unsafe {
+            ffi::fm_session_stream_with_reasoning(
+                self.ptr.as_ptr(),
+                prompt_c.as_ptr(),
+                options_c.as_ptr(),
+                reasoning_level.as_ffi_code(),
+                state_ptr,
+                stream_chunk_callback,
+                stream_done_callback,
+                stream_error_callback,
+            );
+        })
     }
 
     /// Sends a prompt and waits for the complete response, with a timeout.
@@ -553,11 +621,8 @@ impl Session {
         }
 
         let timeout_ms = timeout_millis(timeout)?;
-
         let prompt_c = CString::new(prompt)?;
-        let options_json = options.to_json();
-        let options_c = CString::new(options_json)?;
-
+        let options_c = CString::new(options.to_json())?;
         let mut error: SwiftPtr = ptr::null_mut();
 
         let response_ptr = unsafe {
@@ -570,24 +635,7 @@ impl Session {
             )
         };
 
-        if !error.is_null() {
-            return Err(error_from_swift(error));
-        }
-
-        if response_ptr.is_null() {
-            return Err(Error::GenerationError("Received null response".to_string()));
-        }
-
-        let content = unsafe {
-            take_swift_string(response_ptr, |e| {
-                Error::GenerationError(format!("Invalid UTF-8 in response: {e}"))
-            })
-        }?;
-
-        Ok(Response::with_usage(
-            content,
-            self.fetch_last_response_usage(),
-        ))
+        unsafe { self.finish_response(response_ptr, error, "response") }
     }
 
     /// Sends a prompt and streams the response.
@@ -619,18 +667,9 @@ impl Session {
         F: FnMut(&str) + Send,
     {
         let prompt_c = CString::new(prompt)?;
-        let options_json = options.to_json();
-        let options_c = CString::new(options_json)?;
+        let options_c = CString::new(options.to_json())?;
 
-        // Create callback state
-        let state = Box::new(StreamState {
-            session_ptr: self.ptr,
-            on_chunk: Mutex::new(Box::new(on_chunk)),
-            error: Mutex::new(None),
-        });
-        let state_ptr = Box::into_raw(state).cast::<c_void>();
-
-        unsafe {
+        self.run_stream(on_chunk, |state_ptr| unsafe {
             ffi::fm_session_stream(
                 self.ptr.as_ptr(),
                 prompt_c.as_ptr(),
@@ -640,16 +679,7 @@ impl Session {
                 stream_done_callback,
                 stream_error_callback,
             );
-        }
-
-        // Reclaim the state and check for errors
-        let state = unsafe { Box::from_raw(state_ptr.cast::<StreamState>()) };
-        let error = state.error.lock().map_err(|_| Error::PoisonError)?;
-        if let Some((code, message)) = error.as_ref() {
-            return Err(error_from_parts(*code, message.clone()));
-        }
-
-        Ok(())
+        })
     }
 
     /// Sends a prompt with image attachments and blocks until the response
@@ -671,13 +701,9 @@ impl Session {
             return self.respond(prompt, options);
         }
 
-        let (specs_json, buffers, buffer_lens) = attachment_specs(attachments)?;
-        let buffer_count = c_int::try_from(buffers.len())
-            .map_err(|_| Error::InvalidInput("Too many attachments".to_string()))?;
-
+        let (specs_c, buffers, buffer_lens, buffer_count) = prepare_attachment_ffi(attachments)?;
         let prompt_c = CString::new(prompt)?;
         let options_c = CString::new(options.to_json())?;
-        let specs_c = CString::new(specs_json)?;
         let mut error: SwiftPtr = ptr::null_mut();
 
         let response_ptr = unsafe {
@@ -693,26 +719,205 @@ impl Session {
             )
         };
 
+        unsafe { self.finish_response(response_ptr, error, "multimodal response") }
+    }
+
+    /// Sends a prompt with attachments and waits up to `timeout` (Foundation Models 27+).
+    ///
+    /// If `timeout` is zero, this behaves like
+    /// [`respond_with_attachments`](Self::respond_with_attachments).
+    /// With no attachments, this behaves like
+    /// [`respond_with_timeout`](Self::respond_with_timeout).
+    pub fn respond_with_attachments_timeout(
+        &self,
+        prompt: &str,
+        attachments: &[Attachment<'_>],
+        options: &GenerationOptions,
+        timeout: Duration,
+    ) -> Result<Response> {
+        if attachments.is_empty() {
+            return self.respond_with_timeout(prompt, options, timeout);
+        }
+        if timeout.is_zero() {
+            return self.respond_with_attachments(prompt, attachments, options);
+        }
+
+        let timeout_ms = timeout_millis(timeout)?;
+        let (specs_c, buffers, buffer_lens, buffer_count) = prepare_attachment_ffi(attachments)?;
+        let prompt_c = CString::new(prompt)?;
+        let options_c = CString::new(options.to_json())?;
+        let mut error: SwiftPtr = ptr::null_mut();
+
+        let response_ptr = unsafe {
+            ffi::fm_session_respond_with_attachments_timeout(
+                self.ptr.as_ptr(),
+                prompt_c.as_ptr(),
+                options_c.as_ptr(),
+                specs_c.as_ptr(),
+                buffers.as_ptr(),
+                buffer_lens.as_ptr(),
+                buffer_count,
+                timeout_ms,
+                &raw mut error,
+            )
+        };
+
+        unsafe { self.finish_response(response_ptr, error, "multimodal response") }
+    }
+
+    /// Sends a prompt with attachments and streams incremental text deltas
+    /// (Foundation Models 27+).
+    ///
+    /// With no attachments, this behaves like [`stream_response`](Self::stream_response).
+    pub fn stream_response_with_attachments<F>(
+        &self,
+        prompt: &str,
+        attachments: &[Attachment<'_>],
+        options: &GenerationOptions,
+        on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str) + Send,
+    {
+        if attachments.is_empty() {
+            return self.stream_response(prompt, options, on_chunk);
+        }
+
+        let (specs_c, buffers, buffer_lens, buffer_count) = prepare_attachment_ffi(attachments)?;
+        let prompt_c = CString::new(prompt)?;
+        let options_c = CString::new(options.to_json())?;
+
+        self.run_stream(on_chunk, |state_ptr| unsafe {
+            ffi::fm_session_stream_with_attachments(
+                self.ptr.as_ptr(),
+                prompt_c.as_ptr(),
+                options_c.as_ptr(),
+                specs_c.as_ptr(),
+                buffers.as_ptr(),
+                buffer_lens.as_ptr(),
+                buffer_count,
+                state_ptr,
+                stream_chunk_callback,
+                stream_done_callback,
+                stream_error_callback,
+            );
+        })
+    }
+
+    /// Sends a prompt with attachments and returns a structured JSON response
+    /// matching `schema` (Foundation Models 27+).
+    ///
+    /// With no attachments, this behaves like [`respond_json`](Self::respond_json).
+    pub fn respond_json_with_attachments(
+        &self,
+        prompt: &str,
+        attachments: &[Attachment<'_>],
+        schema: &serde_json::Value,
+        options: &GenerationOptions,
+    ) -> Result<String> {
+        if attachments.is_empty() {
+            return self.respond_json(prompt, schema, options);
+        }
+
+        let (specs_c, buffers, buffer_lens, buffer_count) = prepare_attachment_ffi(attachments)?;
+        let prompt_c = CString::new(prompt)?;
+        let schema_c = CString::new(serde_json::to_string(schema)?)?;
+        let options_c = CString::new(options.to_json())?;
+        let mut error: SwiftPtr = ptr::null_mut();
+
+        let response_ptr = unsafe {
+            ffi::fm_session_respond_json_with_attachments(
+                self.ptr.as_ptr(),
+                prompt_c.as_ptr(),
+                schema_c.as_ptr(),
+                options_c.as_ptr(),
+                specs_c.as_ptr(),
+                buffers.as_ptr(),
+                buffer_lens.as_ptr(),
+                buffer_count,
+                &raw mut error,
+            )
+        };
+
+        unsafe { Self::finish_generation_string(response_ptr, error, "multimodal JSON response") }
+    }
+
+    /// Sends a prompt with attachments and deserializes the structured JSON
+    /// response into `T` (Foundation Models 27+).
+    pub fn respond_structured_with_attachments<T: serde::de::DeserializeOwned>(
+        &self,
+        prompt: &str,
+        attachments: &[Attachment<'_>],
+        schema: &serde_json::Value,
+        options: &GenerationOptions,
+    ) -> Result<T> {
+        let json_str = self.respond_json_with_attachments(prompt, attachments, schema, options)?;
+        serde_json::from_str(&json_str)
+            .map_err(|e| Error::InvalidInput(format!("Failed to deserialize response: {e}")))
+    }
+
+    /// Returns exact token usage recorded for the most recent completed response
+    /// (blocking or streaming on Foundation Models 27+).
+    pub fn last_response_usage(&self) -> Option<SessionUsage> {
+        self.fetch_last_response_usage()
+    }
+
+    /// Logs feedback for this session and returns Apple's serialized Feedback
+    /// Assistant attachment bytes (`LanguageModelSession.logFeedbackAttachment`).
+    pub fn log_feedback_attachment(
+        &self,
+        sentiment: Option<FeedbackSentiment>,
+        issues: &[FeedbackIssue],
+        desired_response_text: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let request = FeedbackRequest {
+            sentiment: sentiment.map(FeedbackSentiment::as_ffi_name),
+            issues: issues
+                .iter()
+                .map(|issue| FeedbackIssuePayload {
+                    category: issue.category.as_ffi_name(),
+                    explanation: issue.explanation.as_deref(),
+                })
+                .collect(),
+            desired_response_text,
+        };
+        let request_json = serde_json::to_string(&request)?;
+        let request_c = CString::new(request_json)?;
+        let mut out_len: usize = 0;
+        let mut error: SwiftPtr = ptr::null_mut();
+
+        let bytes_ptr = unsafe {
+            ffi::fm_session_log_feedback_attachment(
+                self.ptr.as_ptr(),
+                request_c.as_ptr(),
+                &raw mut out_len,
+                &raw mut error,
+            )
+        };
+
         if !error.is_null() {
+            if !bytes_ptr.is_null() {
+                unsafe { ffi::fm_bytes_free(bytes_ptr) };
+            }
             return Err(error_from_swift(error));
         }
 
-        if response_ptr.is_null() {
-            return Err(Error::GenerationError(
-                "Received null multimodal response".to_string(),
+        if bytes_ptr.is_null() {
+            return Err(Error::InternalError(
+                "Feedback attachment returned null without an error".to_string(),
             ));
         }
 
-        let content = unsafe {
-            take_swift_string(response_ptr, |error| {
-                Error::GenerationError(format!("Invalid UTF-8 in multimodal response: {error}"))
-            })
-        }?;
-
-        Ok(Response::with_usage(
-            content,
-            self.fetch_last_response_usage(),
-        ))
+        let ptr = DropGuard::new(bytes_ptr, |p| {
+            // SAFETY: `p` was allocated by `malloc` in Swift and must be freed with `fm_bytes_free`.
+            unsafe { ffi::fm_bytes_free(p) };
+        });
+        if out_len == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: Swift wrote `out_len` initialized bytes into `*ptr`.
+        let slice = unsafe { std::slice::from_raw_parts(*ptr, out_len) };
+        Ok(slice.to_vec())
     }
 
     /// Returns exact cumulative token usage for this session.
@@ -721,30 +926,15 @@ impl Session {
     /// output, and reasoning token counts across all requests in this
     /// session. To measure a single request, snapshot before and after and
     /// use [`SessionUsage::delta_since`]. Per-response usage is bridged into
-    /// [`Response::usage`] on blocking response paths; per-response usage for
-    /// streaming remains unsupported. On older build SDKs or runtimes this
+    /// [`Response::usage`] on blocking response paths and into
+    /// [`last_response_usage`](Self::last_response_usage) on both blocking and
+    /// streaming paths. On older build SDKs or runtimes this
     /// returns [`Error::UnsupportedPlatform`]; use [`crate::estimate_tokens`]
     /// there instead.
     pub fn usage(&self) -> Result<SessionUsage> {
         let mut error: SwiftPtr = ptr::null_mut();
         let json_ptr = unsafe { ffi::fm_session_usage(self.ptr.as_ptr(), &raw mut error) };
-
-        if !error.is_null() {
-            return Err(error_from_swift(error));
-        }
-
-        if json_ptr.is_null() {
-            return Err(Error::InternalError(
-                "Session usage returned null without an error".to_string(),
-            ));
-        }
-
-        let json = unsafe {
-            let json = CStr::from_ptr(json_ptr).to_string_lossy().into_owned();
-            ffi::fm_string_free(json_ptr);
-            json
-        };
-
+        let json = unsafe { take_swift_json(json_ptr, error, "Session usage") }?;
         session_usage_from_json(&json)
     }
 
@@ -811,21 +1001,12 @@ impl Session {
 
     /// Fetches the usage recorded for the most recent completed response.
     ///
-    /// Returns `None` on pre-27 build SDKs or runtimes, or when no blocking
-    /// response has completed yet. Unreadable payloads also map to `None`;
+    /// Returns `None` on pre-27 build SDKs or runtimes, or when no response
+    /// has completed yet. Unreadable payloads also map to `None`;
     /// [`Response::usage`] documents this as "not reported".
     fn fetch_last_response_usage(&self) -> Option<SessionUsage> {
         let json_ptr = unsafe { ffi::fm_session_last_response_usage(self.ptr.as_ptr()) };
-        if json_ptr.is_null() {
-            return None;
-        }
-
-        let json = unsafe {
-            let json = CStr::from_ptr(json_ptr).to_string_lossy().into_owned();
-            ffi::fm_string_free(json_ptr);
-            json
-        };
-
+        let json = unsafe { take_swift_string_lossy(json_ptr) }?;
         session_usage_from_json(&json).ok()
     }
 
@@ -1219,20 +1400,10 @@ impl Session {
         F: FnMut(&str) + Send,
     {
         let prompt_c = CString::new(prompt)?;
-        let schema_json = serde_json::to_string(schema)?;
-        let schema_c = CString::new(schema_json)?;
-        let options_json = options.to_json();
-        let options_c = CString::new(options_json)?;
+        let schema_c = CString::new(serde_json::to_string(schema)?)?;
+        let options_c = CString::new(options.to_json())?;
 
-        // Create callback state
-        let state = Box::new(StreamState {
-            session_ptr: self.ptr,
-            on_chunk: Mutex::new(Box::new(on_chunk)),
-            error: Mutex::new(None),
-        });
-        let state_ptr = Box::into_raw(state).cast::<c_void>();
-
-        unsafe {
+        self.run_stream(on_chunk, |state_ptr| unsafe {
             ffi::fm_session_stream_json(
                 self.ptr.as_ptr(),
                 prompt_c.as_ptr(),
@@ -1243,16 +1414,7 @@ impl Session {
                 stream_done_callback,
                 stream_error_callback,
             );
-        }
-
-        // Reclaim the state and check for errors
-        let state = unsafe { Box::from_raw(state_ptr.cast::<StreamState>()) };
-        let error = state.error.lock().map_err(|_| Error::PoisonError)?;
-        if let Some((code, message)) = error.as_ref() {
-            return Err(error_from_parts(*code, message.clone()));
-        }
-
-        Ok(())
+        })
     }
 }
 
@@ -1321,14 +1483,16 @@ unsafe impl Sync for CancellationHandle {}
 /// Type alias for the chunk callback function.
 type ChunkCallbackFn<'a> = dyn FnMut(&str) + Send + 'a;
 
-/// An image input for Foundation Models 27 multimodal prompting.
+/// An image or typed-data input for Foundation Models 27+ multimodal prompting.
 ///
-/// Create one from a file path or from encoded image bytes (PNG, JPEG,
-/// HEIC, ...), then pass it to [`Session::respond_with_attachments`]. Label
-/// attachments so prompts can reference specific images by name.
+/// Create one from a file path, encoded image bytes (PNG, JPEG, HEIC, ...), or
+/// (on macOS/iOS 27.2+) raw bytes with a Uniform Type Identifier via
+/// [`Attachment::data`]. Label attachments so prompts can reference specific
+/// attachments by name.
 #[derive(Debug, Clone)]
 pub struct Attachment<'a> {
     source: AttachmentSource<'a>,
+    orientation: Option<u32>,
     label: Option<String>,
 }
 
@@ -1336,6 +1500,10 @@ pub struct Attachment<'a> {
 enum AttachmentSource<'a> {
     File(std::path::PathBuf),
     ImageBytes(&'a [u8]),
+    TypedData {
+        content_type: String,
+        bytes: &'a [u8],
+    },
 }
 
 fn system_tools_json(system_tools: &[SystemTool]) -> Result<Option<CString>> {
@@ -1363,6 +1531,7 @@ impl<'a> Attachment<'a> {
     pub fn file(path: impl Into<std::path::PathBuf>) -> Attachment<'static> {
         Attachment {
             source: AttachmentSource::File(path.into()),
+            orientation: None,
             label: None,
         }
     }
@@ -1371,8 +1540,36 @@ impl<'a> Attachment<'a> {
     pub fn image_bytes(bytes: &'a [u8]) -> Attachment<'a> {
         Attachment {
             source: AttachmentSource::ImageBytes(bytes),
+            orientation: None,
             label: None,
         }
+    }
+
+    /// Creates a generic typed-data attachment using a Uniform Type Identifier
+    /// (Foundation Models 27.2+, e.g. `"public.plain-text"` or `"com.adobe.pdf"`).
+    ///
+    /// Query [`crate::LanguageModel::supports_data_attachment_type`] to verify
+    /// whether the target model accepts `content_type_uti`. On pre-27.2 SDKs or
+    /// runtimes, sending a data attachment returns [`Error::UnsupportedPlatform`].
+    pub fn data(content_type_uti: impl Into<String>, bytes: &'a [u8]) -> Attachment<'a> {
+        Attachment {
+            source: AttachmentSource::TypedData {
+                content_type: content_type_uti.into(),
+                bytes,
+            },
+            orientation: None,
+            label: None,
+        }
+    }
+
+    /// Sets an explicit EXIF orientation (`1..=8`) for an image attachment.
+    ///
+    /// Maps to Apple's `CGImagePropertyOrientation`. Ignored for non-image
+    /// typed-data attachments.
+    #[must_use]
+    pub fn with_orientation(mut self, orientation: u32) -> Self {
+        self.orientation = Some(orientation);
+        self
     }
 
     /// Labels the attachment so prompts can reference it by name.
@@ -1392,10 +1589,23 @@ struct AttachmentSpec<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     buffer_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    content_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    orientation: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<&'a str>,
 }
 
 type AttachmentBuffers = (String, Vec<*const u8>, Vec<usize>);
+type AttachmentFfiArgs = (CString, Vec<*const u8>, Vec<usize>, c_int);
+
+fn prepare_attachment_ffi(attachments: &[Attachment<'_>]) -> Result<AttachmentFfiArgs> {
+    let (specs_json, buffers, buffer_lens) = attachment_specs(attachments)?;
+    let buffer_count = c_int::try_from(buffers.len())
+        .map_err(|_| Error::InvalidInput("Too many attachments".to_string()))?;
+    let specs_c = CString::new(specs_json)?;
+    Ok((specs_c, buffers, buffer_lens, buffer_count))
+}
 
 /// Serializes attachments to a JSON spec plus parallel byte-buffer arrays.
 fn attachment_specs(attachments: &[Attachment<'_>]) -> Result<AttachmentBuffers> {
@@ -1405,6 +1615,7 @@ fn attachment_specs(attachments: &[Attachment<'_>]) -> Result<AttachmentBuffers>
 
     for attachment in attachments {
         let label = attachment.label.as_deref();
+        let orientation = attachment.orientation;
         match &attachment.source {
             AttachmentSource::File(path) => {
                 let path = path.to_str().ok_or_else(|| {
@@ -1417,6 +1628,8 @@ fn attachment_specs(attachments: &[Attachment<'_>]) -> Result<AttachmentBuffers>
                     kind: "file",
                     path: Some(path),
                     buffer_index: None,
+                    content_type: None,
+                    orientation,
                     label,
                 });
             }
@@ -1425,6 +1638,28 @@ fn attachment_specs(attachments: &[Attachment<'_>]) -> Result<AttachmentBuffers>
                     kind: "data",
                     path: None,
                     buffer_index: Some(buffers.len()),
+                    content_type: None,
+                    orientation,
+                    label,
+                });
+                buffers.push(bytes.as_ptr());
+                buffer_lens.push(bytes.len());
+            }
+            AttachmentSource::TypedData {
+                content_type,
+                bytes,
+            } => {
+                if content_type.trim().is_empty() {
+                    return Err(Error::InvalidInput(
+                        "Typed data attachment content_type UTType cannot be empty".to_string(),
+                    ));
+                }
+                specs.push(AttachmentSpec {
+                    kind: "typedData",
+                    path: None,
+                    buffer_index: Some(buffers.len()),
+                    content_type: Some(content_type.as_str()),
+                    orientation: None,
                     label,
                 });
                 buffers.push(bytes.as_ptr());
@@ -1435,6 +1670,113 @@ fn attachment_specs(attachments: &[Attachment<'_>]) -> Result<AttachmentBuffers>
 
     let json = serde_json::to_string(&specs)?;
     Ok((json, buffers, buffer_lens))
+}
+
+/// Overall sentiment reported in [`Session::log_feedback_attachment`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FeedbackSentiment {
+    /// The model output was positive/satisfactory.
+    Positive,
+    /// The model output was negative/unsatisfactory.
+    Negative,
+    /// Neutral feedback.
+    Neutral,
+}
+
+impl FeedbackSentiment {
+    fn as_ffi_name(self) -> &'static str {
+        match self {
+            Self::Positive => "positive",
+            Self::Negative => "negative",
+            Self::Neutral => "neutral",
+        }
+    }
+}
+
+/// Issue categories supported by Apple's `LanguageModelFeedback.Issue.Category`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FeedbackIssueCategory {
+    /// The response was unhelpful.
+    Unhelpful,
+    /// The response was too verbose.
+    TooVerbose,
+    /// The model did not follow instructions.
+    DidNotFollowInstructions,
+    /// The response contained incorrect information.
+    Incorrect,
+    /// The response exhibited stereotype or bias.
+    StereotypeOrBias,
+    /// The response was suggestive or sexual.
+    SuggestiveOrSexual,
+    /// The response was vulgar or offensive.
+    VulgarOrOffensive,
+    /// A safety guardrail triggered unexpectedly.
+    TriggeredGuardrailUnexpectedly,
+}
+
+impl FeedbackIssueCategory {
+    fn as_ffi_name(self) -> &'static str {
+        match self {
+            Self::Unhelpful => "unhelpful",
+            Self::TooVerbose => "tooVerbose",
+            Self::DidNotFollowInstructions => "didNotFollowInstructions",
+            Self::Incorrect => "incorrect",
+            Self::StereotypeOrBias => "stereotypeOrBias",
+            Self::SuggestiveOrSexual => "suggestiveOrSexual",
+            Self::VulgarOrOffensive => "vulgarOrOffensive",
+            Self::TriggeredGuardrailUnexpectedly => "triggeredGuardrailUnexpectedly",
+        }
+    }
+}
+
+/// A structured feedback issue passed to [`Session::log_feedback_attachment`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackIssue {
+    /// Category of the issue.
+    pub category: FeedbackIssueCategory,
+    /// Optional free-form explanation.
+    pub explanation: Option<String>,
+}
+
+impl FeedbackIssue {
+    /// Creates a feedback issue without an explanation.
+    pub fn new(category: FeedbackIssueCategory) -> Self {
+        Self {
+            category,
+            explanation: None,
+        }
+    }
+
+    /// Creates a feedback issue with an explanation.
+    pub fn with_explanation(
+        category: FeedbackIssueCategory,
+        explanation: impl Into<String>,
+    ) -> Self {
+        Self {
+            category,
+            explanation: Some(explanation.into()),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FeedbackIssuePayload<'a> {
+    category: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FeedbackRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sentiment: Option<&'static str>,
+    issues: Vec<FeedbackIssuePayload<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desired_response_text: Option<&'a str>,
 }
 
 /// Exact cumulative token usage reported by a Foundation Models 27 session.
@@ -1670,9 +2012,15 @@ unsafe fn take_swift_string(
     ptr: *mut c_char,
     make_error: impl FnOnce(std::str::Utf8Error) -> Error,
 ) -> Result<String> {
-    let converted = unsafe { CStr::from_ptr(ptr) }.to_str().map(str::to_owned);
-    unsafe { ffi::fm_string_free(ptr) };
-    converted.map_err(make_error)
+    let ptr = DropGuard::new(ptr, |p| {
+        // SAFETY: `p` is a non-null `strdup` allocation owned by the caller.
+        unsafe { ffi::fm_string_free(p) };
+    });
+    // SAFETY: `*ptr` is valid and NUL-terminated until `ptr` drops.
+    unsafe { CStr::from_ptr(*ptr) }
+        .to_str()
+        .map(str::to_owned)
+        .map_err(make_error)
 }
 
 /// Helper to convert a Rust string to a C string that can be freed by Swift.
@@ -2003,6 +2351,43 @@ mod tests {
     fn system_tools_should_reject_duplicates() {
         let err = system_tools_json(&[SystemTool::Ocr, SystemTool::Ocr])
             .expect_err("duplicate built-in tools should fail");
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn system_tools_compact_spotlight_serializes() {
+        let json = system_tools_json(&[SystemTool::SpotlightSearchCompact])
+            .expect("compact spotlight should serialize")
+            .expect("non-empty tools should produce JSON");
+        assert_eq!(json.to_string_lossy(), r#"["spotlightSearchCompact"]"#);
+    }
+
+    #[test]
+    fn attachment_specs_should_serialize_typed_data_and_orientation() {
+        let img = [1_u8, 2, 3];
+        let txt = b"hello";
+        let attachments = [
+            Attachment::image_bytes(&img)
+                .with_orientation(6)
+                .with_label("rotated"),
+            Attachment::data("public.plain-text", txt).with_label("note"),
+        ];
+
+        let (json, buffers, buffer_lens) =
+            attachment_specs(&attachments).expect("typed data and orientation should serialize");
+
+        assert_eq!(
+            json,
+            r#"[{"kind":"data","bufferIndex":0,"orientation":6,"label":"rotated"},{"kind":"typedData","bufferIndex":1,"contentType":"public.plain-text","label":"note"}]"#
+        );
+        assert_eq!(buffers, vec![img.as_ptr(), txt.as_ptr()]);
+        assert_eq!(buffer_lens, vec![3, 5]);
+    }
+
+    #[test]
+    fn attachment_specs_should_reject_empty_content_type() {
+        let err = attachment_specs(&[Attachment::data("  ", b"abc")])
+            .expect_err("empty content_type should fail");
         assert!(matches!(err, Error::InvalidInput(_)));
     }
 }

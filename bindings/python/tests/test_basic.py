@@ -13,7 +13,10 @@ def test_import():
     import fm
 
     assert hasattr(fm, "SystemLanguageModel")
+    assert hasattr(fm, "ModelCapabilities")
+    assert hasattr(fm, "ModelVariant")
     assert hasattr(fm, "Session")
+    assert hasattr(fm, "Attachment")
     assert hasattr(fm, "GenerationOptions")
     assert hasattr(fm, "Response")
     assert hasattr(fm, "Schema")
@@ -70,10 +73,37 @@ def test_generation_options():
         temperature=0.7,
         sampling=fm.Sampling.Random,
         max_response_tokens=500,
+        top_k=40,
+        probability_threshold=0.9,
+        seed=42,
     )
     assert opts.temperature == 0.7
     assert opts.sampling == fm.Sampling.Random
     assert opts.max_response_tokens == 500
+    assert opts.top_k == 40
+    assert opts.probability_threshold == 0.9
+    assert opts.seed == 42
+
+    with pytest.raises(ValueError, match="top_k"):
+        fm.GenerationOptions(top_k=0)
+
+    with pytest.raises(ValueError, match="probability_threshold"):
+        fm.GenerationOptions(probability_threshold=0.0)
+
+
+def test_attachment_constructors():
+    """Test Attachment factory methods including typed data and orientation."""
+    import fm
+
+    file_att = fm.Attachment.file("receipt.png", label="receipt", orientation=6)
+    assert "receipt.png" in repr(file_att)
+
+    img_att = fm.Attachment.image_bytes(b"\x89PNG", label="img", orientation=1)
+    assert "4 bytes" in repr(img_att)
+
+    data_att = fm.Attachment.data("public.plain-text", b"hello", label="doc")
+    assert "public.plain-text" in repr(data_att)
+    assert "5 bytes" in repr(data_att)
 
 
 def test_generation_options_temperature_validation():

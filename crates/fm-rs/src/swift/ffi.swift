@@ -60,7 +60,7 @@ public typealias StreamErrorCallbackFn = @Sendable @convention(c) (
 /// The Rust caller keeps `userData` alive until the synchronous stream FFI
 /// function returns. Bundling it with Sendable C function pointers makes that
 /// lifetime contract explicit when the callbacks move into a detached task.
-private struct StreamCallbackContext: @unchecked Sendable {
+struct StreamCallbackContext: @unchecked Sendable {
     let userData: UnsafeMutableRawPointer?
     let onChunk: StreamChunkCallbackFn
     let onDone: StreamDoneCallbackFn
@@ -127,6 +127,16 @@ func createError(_ message: String, code: FFIErrorCode, toolName: String? = nil,
     return Unmanaged.passRetained(errorInfo as AnyObject).toOpaque()
 }
 
+struct UnsupportedPlatformError: Error, LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+struct InvalidInputError: Error, LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 /// Creates an error object from a Swift Error, extracting tool context if available.
 private func createErrorFromException(_ error: Error, defaultCode: FFIErrorCode = .generationFailed) -> UnsafeMutableRawPointer {
     if let toolError = error as? ToolError {
@@ -138,10 +148,33 @@ private func createErrorFromException(_ error: Error, defaultCode: FFIErrorCode 
         )
     } else if let timeoutError = error as? TimeoutError {
         return createError(timeoutError.message, code: .timeout)
+    } else if let unsupported = error as? UnsupportedPlatformError {
+        return createError(unsupported.message, code: .unsupportedPlatform)
+    } else if let invalidInput = error as? InvalidInputError {
+        return createError(invalidInput.message, code: .invalidInput)
     } else if let (code, message) = classifyPlatformError(error) {
         return createError(message, code: code)
     } else {
         return createError(error.localizedDescription, code: defaultCode)
+    }
+}
+
+/// Classifies an error for streaming callbacks into `(FFIErrorCode.rawValue, message)`.
+func classifyStreamError(_ error: Error) -> (Int32, String) {
+    if let toolError = error as? ToolError {
+        var msg = toolError.message
+        if let name = toolError.toolName {
+            msg += " [tool: \(name)]"
+        }
+        return (FFIErrorCode.toolError.rawValue, msg)
+    } else if let unsupported = error as? UnsupportedPlatformError {
+        return (FFIErrorCode.unsupportedPlatform.rawValue, unsupported.message)
+    } else if let invalidInput = error as? InvalidInputError {
+        return (FFIErrorCode.invalidInput.rawValue, invalidInput.message)
+    } else if let (code, message) = classifyPlatformError(error) {
+        return (code.rawValue, message)
+    } else {
+        return (FFIErrorCode.generationFailed.rawValue, error.localizedDescription)
     }
 }
 
@@ -241,6 +274,11 @@ func createGenerationErrorFromException(_ error: Error) -> UnsafeMutableRawPoint
 /// Models 27 adds the public `LanguageModel` protocol and PCC model. Keeping the
 /// concrete model inside closures lets this common source continue to compile
 /// with the 26 SDK while a separate 27-only source supplies PCC closures.
+func encodeStringArrayJson(_ values: [String]) -> String? {
+    guard let data = try? JSONEncoder().encode(values) else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+
 final class LanguageModelBox: @unchecked Sendable {
     let systemModel: SystemLanguageModel?
     private let isAvailableHandler: () -> Bool
@@ -251,6 +289,16 @@ final class LanguageModelBox: @unchecked Sendable {
     let quotaUsageJson: (() -> String?)?
     /// Returns the model context size in tokens; nil when unsupported.
     let contextSize: (() throws -> Int64)?
+    /// Returns model capabilities as JSON; nil on pre-27 SDKs/runtimes.
+    let capabilitiesJson: (() -> String?)?
+    /// Returns whether the model supports the given locale identifier.
+    let supportsLocale: ((String) throws -> Bool)?
+    /// Returns supported BCP-47 language identifiers as JSON array.
+    let supportedLanguagesJson: (() throws -> String?)?
+    /// Returns whether the model supports the given UTType for data attachments (27.2+).
+    let supportsDataAttachmentType: ((String) throws -> Bool)?
+    /// Returns whether the model supports the given UTType for data entries (27.2+).
+    let supportsDataEntryType: ((String) throws -> Bool)?
 
     init(
         systemModel: SystemLanguageModel? = nil,
@@ -259,7 +307,12 @@ final class LanguageModelBox: @unchecked Sendable {
         makeSession: @escaping ([any Tool], Instructions?) -> LanguageModelSession,
         makeTranscriptSession: @escaping ([any Tool], Transcript) -> LanguageModelSession,
         quotaUsageJson: (() -> String?)? = nil,
-        contextSize: (() throws -> Int64)? = nil
+        contextSize: (() throws -> Int64)? = nil,
+        capabilitiesJson: (() -> String?)? = nil,
+        supportsLocale: ((String) throws -> Bool)? = nil,
+        supportedLanguagesJson: (() throws -> String?)? = nil,
+        supportsDataAttachmentType: ((String) throws -> Bool)? = nil,
+        supportsDataEntryType: ((String) throws -> Bool)? = nil
     ) {
         self.systemModel = systemModel
         isAvailableHandler = isAvailable
@@ -268,6 +321,11 @@ final class LanguageModelBox: @unchecked Sendable {
         transcriptSessionFactory = makeTranscriptSession
         self.quotaUsageJson = quotaUsageJson
         self.contextSize = contextSize
+        self.capabilitiesJson = capabilitiesJson
+        self.supportsLocale = supportsLocale
+        self.supportedLanguagesJson = supportedLanguagesJson
+        self.supportsDataAttachmentType = supportsDataAttachmentType
+        self.supportsDataEntryType = supportsDataEntryType
     }
 
     var isAvailable: Bool { isAvailableHandler() }
@@ -297,9 +355,8 @@ private func systemModelAvailabilityCode(_ model: SystemLanguageModel) -> Int32 
     }
 }
 
-private func makeSystemLanguageModelBox() -> LanguageModelBox {
-    let model = SystemLanguageModel.default
-    return LanguageModelBox(
+private func wrapSystemLanguageModel(_ model: SystemLanguageModel) -> LanguageModelBox {
+    LanguageModelBox(
         systemModel: model,
         isAvailable: { model.isAvailable },
         availability: { systemModelAvailabilityCode(model) },
@@ -309,7 +366,17 @@ private func makeSystemLanguageModelBox() -> LanguageModelBox {
         makeTranscriptSession: { tools, transcript in
             LanguageModelSession(model: model, tools: tools, transcript: transcript)
         },
-        contextSize: systemModelContextSizeHandler(model)
+        contextSize: systemModelContextSizeHandler(model),
+        capabilitiesJson: systemModelCapabilitiesHandler(model),
+        supportsLocale: { identifier in
+            model.supportsLocale(Locale(identifier: identifier))
+        },
+        supportedLanguagesJson: {
+            let identifiers = model.supportedLanguages.map { $0.minimalIdentifier }.sorted()
+            return encodeStringArrayJson(identifiers)
+        },
+        supportsDataAttachmentType: systemModelSupportsDataAttachmentTypeHandler(model),
+        supportsDataEntryType: systemModelSupportsDataEntryTypeHandler(model)
     )
 }
 
@@ -317,8 +384,164 @@ private func makeSystemLanguageModelBox() -> LanguageModelBox {
 @_cdecl("fm_model_default")
 public func fm_model_default(_ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?) -> UnsafeMutableRawPointer? {
     _ = errorOut
-    let model = makeSystemLanguageModelBox()
+    let model = wrapSystemLanguageModel(SystemLanguageModel.default)
     return Unmanaged.passRetained(model as AnyObject).toOpaque()
+}
+
+/// Creates a configured SystemLanguageModel with explicit use case and guardrails.
+/// `useCase`: 0 = general, 1 = contentTagging.
+/// `guardrails`: 0 = default, 1 = permissiveContentTransformations.
+@_cdecl("fm_model_system")
+public func fm_model_system(
+    _ useCaseRaw: Int32,
+    _ guardrailsRaw: Int32,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> UnsafeMutableRawPointer? {
+    let useCase: SystemLanguageModel.UseCase
+    switch useCaseRaw {
+    case 0:
+        useCase = .general
+    case 1:
+        useCase = .contentTagging
+    default:
+        errorOut?.pointee = createError(
+            "System model use case must be 0 (general) or 1 (contentTagging)",
+            code: .invalidInput
+        )
+        return nil
+    }
+
+    let guardrails: SystemLanguageModel.Guardrails
+    switch guardrailsRaw {
+    case 0:
+        guardrails = .default
+    case 1:
+        guardrails = .permissiveContentTransformations
+    default:
+        errorOut?.pointee = createError(
+            "Guardrails must be 0 (default) or 1 (permissiveContentTransformations)",
+            code: .invalidInput
+        )
+        return nil
+    }
+
+    let model = wrapSystemLanguageModel(SystemLanguageModel(useCase: useCase, guardrails: guardrails))
+    return Unmanaged.passRetained(model as AnyObject).toOpaque()
+}
+
+/// Returns model capabilities as JSON (Foundation Models 27).
+@_cdecl("fm_model_capabilities")
+public func fm_model_capabilities(
+    _ modelPtr: UnsafeMutableRawPointer,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> UnsafeMutablePointer<CChar>? {
+    let model = Unmanaged<AnyObject>.fromOpaque(modelPtr).takeUnretainedValue() as! LanguageModelBox
+    guard let capabilitiesJson = model.capabilitiesJson else {
+        errorOut?.pointee = createError(
+            "Model capabilities require macOS/iOS 27.0 or later",
+            code: .unsupportedPlatform
+        )
+        return nil
+    }
+    guard let json = capabilitiesJson() else {
+        errorOut?.pointee = createError("Failed to encode model capabilities", code: .unknown)
+        return nil
+    }
+    return strdup(json)
+}
+
+private func runModelBoolQuery(
+    _ modelPtr: UnsafeMutableRawPointer,
+    _ arg: UnsafePointer<CChar>,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
+    unsupportedMessage: String,
+    query: (LanguageModelBox) -> ((String) throws -> Bool)?
+) -> Int32 {
+    let model = Unmanaged<AnyObject>.fromOpaque(modelPtr).takeUnretainedValue() as! LanguageModelBox
+    guard let check = query(model) else {
+        errorOut?.pointee = createError(unsupportedMessage, code: .unsupportedPlatform)
+        return -1
+    }
+    do {
+        return try check(String(cString: arg)) ? 1 : 0
+    } catch {
+        errorOut?.pointee = createErrorFromException(error)
+        return -1
+    }
+}
+
+/// Checks whether the model supports the given locale identifier.
+/// Returns 1 for true, 0 for false, or -1 on error.
+@_cdecl("fm_model_supports_locale")
+public func fm_model_supports_locale(
+    _ modelPtr: UnsafeMutableRawPointer,
+    _ localeIdentifier: UnsafePointer<CChar>,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> Int32 {
+    runModelBoolQuery(
+        modelPtr,
+        localeIdentifier,
+        errorOut,
+        unsupportedMessage: "Locale checking is not supported by this model"
+    ) { $0.supportsLocale }
+}
+
+/// Returns supported BCP-47 language identifiers as a JSON array.
+@_cdecl("fm_model_supported_languages")
+public func fm_model_supported_languages(
+    _ modelPtr: UnsafeMutableRawPointer,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> UnsafeMutablePointer<CChar>? {
+    let model = Unmanaged<AnyObject>.fromOpaque(modelPtr).takeUnretainedValue() as! LanguageModelBox
+    guard let supportedLanguagesJson = model.supportedLanguagesJson else {
+        errorOut?.pointee = createError(
+            "Supported languages listing is not supported by this model",
+            code: .unsupportedPlatform
+        )
+        return nil
+    }
+    do {
+        guard let json = try supportedLanguagesJson() else {
+            errorOut?.pointee = createError("Failed to encode supported languages", code: .unknown)
+            return nil
+        }
+        return strdup(json)
+    } catch {
+        errorOut?.pointee = createErrorFromException(error)
+        return nil
+    }
+}
+
+/// Checks whether the model supports a UTType for data attachments (macOS/iOS 27.2+).
+/// Returns 1 for true, 0 for false, or -1 on error.
+@_cdecl("fm_model_supports_data_attachment_type")
+public func fm_model_supports_data_attachment_type(
+    _ modelPtr: UnsafeMutableRawPointer,
+    _ uti: UnsafePointer<CChar>,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> Int32 {
+    runModelBoolQuery(
+        modelPtr,
+        uti,
+        errorOut,
+        unsupportedMessage: "Data attachment type queries require the macOS/iOS 27.2 SDK and runtime"
+    ) { $0.supportsDataAttachmentType }
+}
+
+/// Checks whether the model supports a UTType for data entries (macOS/iOS 27.2+).
+/// Returns 1 for true, 0 for false, or -1 on error.
+@_cdecl("fm_model_supports_data_entry_type")
+public func fm_model_supports_data_entry_type(
+    _ modelPtr: UnsafeMutableRawPointer,
+    _ uti: UnsafePointer<CChar>,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> Int32 {
+    runModelBoolQuery(
+        modelPtr,
+        uti,
+        errorOut,
+        unsupportedMessage: "Data entry type queries require the macOS/iOS 27.2 SDK and runtime"
+    ) { $0.supportsDataEntryType }
 }
 
 /// Checks if the model is available.
@@ -1153,47 +1376,30 @@ public func fm_session_respond_with_timeout(
 
 // MARK: - Session Streaming
 
-/// Starts streaming a response.
-///
-/// Tool invocations during streaming are handled through the GenericToolBridge
-/// registered during session creation, not through a separate callback.
-@_cdecl("fm_session_stream")
-public func fm_session_stream(
-    _ sessionPtr: UnsafeMutableRawPointer,
-    _ prompt: UnsafePointer<CChar>,
-    _ optionsJson: UnsafePointer<CChar>?,
-    _ userData: UnsafeMutableRawPointer?,
-    _ onChunk: @escaping StreamChunkCallbackFn,
-    _ onDone: @escaping StreamDoneCallbackFn,
-    _ onError: @escaping StreamErrorCallbackFn
+/// Runs a text response stream, emitting incremental UTF-8 deltas and recording
+/// per-response usage when the runtime provides snapshot usage (27.0+).
+func runIncrementalTextStream(
+    state: SessionState,
+    callbacks: StreamCallbackContext,
+    queueLabel: String,
+    makeStream: @escaping @Sendable () -> sending LanguageModelSession.ResponseStream<String>
 ) {
-    let state = Unmanaged<AnyObject>.fromOpaque(sessionPtr).takeUnretainedValue() as! SessionState
-    let promptString = String(cString: prompt)
-    let options = parseGenerationOptions(optionsJson)
-
-    // Streaming records no per-response usage; clear any value left by a
-    // previous blocking response so fm_session_last_response_usage cannot
-    // return stale data.
     state.setLastResponseUsage(nil)
 
-    let callbackQueue = DispatchQueue(label: "fm.ffi.callbacks", qos: .userInteractive)
-    let callbacks = StreamCallbackContext(
-        userData: userData,
-        onChunk: onChunk,
-        onDone: onDone,
-        onError: onError
-    )
+    let callbackQueue = DispatchQueue(label: queueLabel, qos: .userInteractive)
     let semaphore = DispatchSemaphore(value: 0)
 
     state.beginTrackedTask {
         do {
-            let stream = state.session.streamResponse(to: promptString, options: options)
+            let stream = makeStream()
 
             // The framework yields cumulative snapshots; emit only the newly
             // generated suffix so Rust callers receive incremental chunks.
             var emittedContent = ""
+            var latestUsageJson: String?
 
             for try await partialResponse in stream {
+                latestUsageJson = snapshotUsageJson(partialResponse)
                 let content = partialResponse.content
                 let delta: String
                 if let suffix = incrementalSuffix(of: content, after: emittedContent) {
@@ -1229,6 +1435,9 @@ public func fm_session_stream(
             }
 
             let completed = state.finishCurrentTask()
+            if completed {
+                state.setLastResponseUsage(latestUsageJson)
+            }
             callbackQueue.sync {
                 if completed {
                     callbacks.onDone(callbacks.userData)
@@ -1240,23 +1449,7 @@ public func fm_session_stream(
             }
         } catch {
             callbackQueue.sync {
-                // Extract tool error context if available
-                let (errorCode, errorMessage): (Int32, String)
-                if let toolError = error as? ToolError {
-                    // Include tool context in the error message for streaming
-                    var msg = toolError.message
-                    if let name = toolError.toolName {
-                        msg += " [tool: \(name)]"
-                    }
-                    errorCode = FFIErrorCode.toolError.rawValue
-                    errorMessage = msg
-                } else if let (code, message) = classifyPlatformError(error) {
-                    errorCode = code.rawValue
-                    errorMessage = message
-                } else {
-                    errorCode = FFIErrorCode.generationFailed.rawValue
-                    errorMessage = error.localizedDescription
-                }
+                let (errorCode, errorMessage) = classifyStreamError(error)
                 errorMessage.withCString { ptr in
                     callbacks.onError(callbacks.userData, errorCode, ptr)
                 }
@@ -1270,6 +1463,38 @@ public func fm_session_stream(
     state.setTask(nil)
 }
 
+/// Starts streaming a response.
+///
+/// Tool invocations during streaming are handled through the GenericToolBridge
+/// registered during session creation, not through a separate callback.
+@_cdecl("fm_session_stream")
+public func fm_session_stream(
+    _ sessionPtr: UnsafeMutableRawPointer,
+    _ prompt: UnsafePointer<CChar>,
+    _ optionsJson: UnsafePointer<CChar>?,
+    _ userData: UnsafeMutableRawPointer?,
+    _ onChunk: @escaping StreamChunkCallbackFn,
+    _ onDone: @escaping StreamDoneCallbackFn,
+    _ onError: @escaping StreamErrorCallbackFn
+) {
+    let state = Unmanaged<AnyObject>.fromOpaque(sessionPtr).takeUnretainedValue() as! SessionState
+    let promptString = String(cString: prompt)
+    let options = parseGenerationOptions(optionsJson)
+    let callbacks = StreamCallbackContext(
+        userData: userData,
+        onChunk: onChunk,
+        onDone: onDone,
+        onError: onError
+    )
+    runIncrementalTextStream(
+        state: state,
+        callbacks: callbacks,
+        queueLabel: "fm.ffi.callbacks"
+    ) {
+        state.session.streamResponse(to: promptString, options: options)
+    }
+}
+
 /// Cancels an ongoing stream operation.
 @_cdecl("fm_session_cancel")
 public func fm_session_cancel(_ sessionPtr: UnsafeMutableRawPointer) {
@@ -1277,9 +1502,9 @@ public func fm_session_cancel(_ sessionPtr: UnsafeMutableRawPointer) {
     state.cancelCurrentTask()
 }
 
-/// Returns the usage recorded for the most recent completed response, or
-/// null when none has been recorded (pre-27 SDKs/runtimes, or no blocking
-/// response has finished yet). Caller frees with `fm_string_free`.
+/// Returns the usage recorded for the most recent completed response (blocking
+/// or macOS 27+ streaming), or null when none has been recorded. Caller frees
+/// with `fm_string_free`.
 @_cdecl("fm_session_last_response_usage")
 public func fm_session_last_response_usage(
     _ sessionPtr: UnsafeMutableRawPointer
@@ -1346,6 +1571,27 @@ public func fm_session_prewarm(_ sessionPtr: UnsafeMutableRawPointer, _ promptPr
 
 // MARK: - Generation Options
 
+private func resolveSamplingMode(
+    sampling: String?,
+    topK: UInt32?,
+    probabilityThreshold: Double?,
+    seed: UInt64?
+) -> GenerationOptions.SamplingMode? {
+    if sampling == "greedy" {
+        return .greedy
+    }
+    if let topK, topK > 0 {
+        return .random(top: Int(topK), seed: seed)
+    }
+    if let probabilityThreshold, probabilityThreshold > 0.0, probabilityThreshold <= 1.0 {
+        return .random(probabilityThreshold: probabilityThreshold, seed: seed)
+    }
+    if let seed {
+        return .random(probabilityThreshold: 1.0, seed: seed)
+    }
+    return nil
+}
+
 /// Parses generation options from JSON string.
 func parseGenerationOptions(_ optionsJson: UnsafePointer<CChar>?) -> GenerationOptions {
     guard let optionsJson = optionsJson else {
@@ -1359,10 +1605,14 @@ func parseGenerationOptions(_ optionsJson: UnsafePointer<CChar>?) -> GenerationO
 
     do {
         let decoded = try JSONDecoder().decode(GenerationOptionsDTO.self, from: jsonData)
-
-        // Note: seed is not supported in current GenerationOptions API
-        return makeGenerationOptions(
+        let samplingMode = resolveSamplingMode(
             sampling: decoded.sampling,
+            topK: decoded.topK,
+            probabilityThreshold: decoded.probabilityThreshold,
+            seed: decoded.seed
+        )
+        return makeGenerationOptions(
+            samplingMode: samplingMode,
             temperature: decoded.temperature,
             maximumResponseTokens: decoded.maximumResponseTokens,
             toolCallingMode: decoded.toolCallingMode
@@ -1377,13 +1627,15 @@ private struct GenerationOptionsDTO: Decodable {
     var temperature: Double?
     var sampling: String?
     var maximumResponseTokens: UInt32?
+    var topK: UInt32?
+    var probabilityThreshold: Double?
     var seed: UInt64?
     var toolCallingMode: String?
 }
 
 // MARK: - Structured (JSON) Response
 
-private func structuredPrompt(_ prompt: String, schema: String) -> String {
+func structuredPrompt(_ prompt: String, schema: String) -> String {
     """
     \(prompt)
 
@@ -1505,9 +1757,8 @@ public func fm_session_stream_json(
 
     let formattedPrompt = structuredPrompt(promptString, schema: schemaString)
 
-    // Streaming records no per-response usage; clear any value left by a
-    // previous blocking response so fm_session_last_response_usage cannot
-    // return stale data.
+    // Clear any value left by a previous response so a failed or cancelled
+    // stream cannot leave stale usage in fm_session_last_response_usage.
     state.setLastResponseUsage(nil)
 
     let callbackQueue = DispatchQueue(label: "fm.ffi.callbacks.json", qos: .userInteractive)
@@ -1523,7 +1774,9 @@ public func fm_session_stream_json(
         do {
             let stream = state.session.streamResponse(to: formattedPrompt, options: options)
 
+            var latestUsageJson: String?
             for try await partialResponse in stream {
+                latestUsageJson = snapshotUsageJson(partialResponse)
                 let content = partialResponse.content
                 callbackQueue.sync {
                     content.withCString { ptr in
@@ -1547,6 +1800,9 @@ public func fm_session_stream_json(
             }
 
             let completed = state.finishCurrentTask()
+            if completed {
+                state.setLastResponseUsage(latestUsageJson)
+            }
             callbackQueue.sync {
                 if completed {
                     callbacks.onDone(callbacks.userData)
@@ -1580,7 +1836,7 @@ public func fm_session_stream_json(
 }
 
 /// Extracts JSON from a response that might contain markdown code blocks or extra text.
-private func extractJson(from content: String) -> String {
+func extractJson(from content: String) -> String {
     let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
 
     // Check for markdown code block
@@ -1672,7 +1928,118 @@ private func extractBalancedJson(from content: String, open: Character, close: C
     return content
 }
 
-// MARK: - String Helpers
+// MARK: - Feedback Attachment
+
+private struct FeedbackIssueDTO: Decodable {
+    let category: String
+    let explanation: String?
+}
+
+private struct FeedbackRequestDTO: Decodable {
+    let sentiment: String?
+    let issues: [FeedbackIssueDTO]?
+    let desiredResponseText: String?
+}
+
+private func parseFeedbackSentiment(_ raw: String?) throws -> LanguageModelFeedback.Sentiment? {
+    guard let raw else { return nil }
+    switch raw {
+    case "positive":
+        return .positive
+    case "negative":
+        return .negative
+    case "neutral":
+        return .neutral
+    default:
+        throw InvalidInputError(
+            message: "Feedback sentiment must be positive, negative, or neutral, got '\(raw)'"
+        )
+    }
+}
+
+private func parseFeedbackIssueCategory(_ raw: String) throws -> LanguageModelFeedback.Issue.Category {
+    switch raw {
+    case "unhelpful":
+        return .unhelpful
+    case "tooVerbose":
+        return .tooVerbose
+    case "didNotFollowInstructions":
+        return .didNotFollowInstructions
+    case "incorrect":
+        return .incorrect
+    case "stereotypeOrBias":
+        return .stereotypeOrBias
+    case "suggestiveOrSexual":
+        return .suggestiveOrSexual
+    case "vulgarOrOffensive":
+        return .vulgarOrOffensive
+    case "triggeredGuardrailUnexpectedly":
+        return .triggeredGuardrailUnexpectedly
+    default:
+        throw InvalidInputError(message: "Unknown feedback issue category '\(raw)'")
+    }
+}
+
+/// Logs feedback for the session and returns the serialized Feedback Assistant
+/// attachment bytes. Caller frees the returned buffer with `fm_bytes_free`.
+@_cdecl("fm_session_log_feedback_attachment")
+public func fm_session_log_feedback_attachment(
+    _ sessionPtr: UnsafeMutableRawPointer,
+    _ requestJson: UnsafePointer<CChar>,
+    _ outLen: UnsafeMutablePointer<UInt>,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> UnsafeMutablePointer<UInt8>? {
+    let state = Unmanaged<AnyObject>.fromOpaque(sessionPtr).takeUnretainedValue() as! SessionState
+    let jsonString = String(cString: requestJson)
+    guard let jsonData = jsonString.data(using: .utf8),
+          let request = try? JSONDecoder().decode(FeedbackRequestDTO.self, from: jsonData)
+    else {
+        errorOut?.pointee = createError("Invalid feedback request JSON", code: .invalidInput)
+        return nil
+    }
+
+    do {
+        let sentiment = try parseFeedbackSentiment(request.sentiment)
+        let issues = try (request.issues ?? []).map { dto in
+            LanguageModelFeedback.Issue(
+                category: try parseFeedbackIssueCategory(dto.category),
+                explanation: dto.explanation
+            )
+        }
+        let desiredOutput: Transcript.Entry? = request.desiredResponseText.map { content in
+            let text = Transcript.TextSegment(content: content)
+            let response = Transcript.Response(assetIDs: [], segments: [.text(text)])
+            return Transcript.Entry.response(response)
+        }
+        let data = state.session.logFeedbackAttachment(
+            sentiment: sentiment,
+            issues: issues,
+            desiredOutput: desiredOutput
+        )
+        outLen.pointee = UInt(data.count)
+        let allocSize = max(data.count, 1)
+        guard let buffer = malloc(allocSize)?.assumingMemoryBound(to: UInt8.self) else {
+            errorOut?.pointee = createError("Failed to allocate feedback buffer", code: .unknown)
+            return nil
+        }
+        if !data.isEmpty {
+            data.copyBytes(to: buffer, count: data.count)
+        }
+        return buffer
+    } catch {
+        errorOut?.pointee = createErrorFromException(error)
+        return nil
+    }
+}
+
+// MARK: - String & Byte Helpers
+
+/// Frees a byte buffer allocated by the Swift layer (malloc).
+@_cdecl("fm_bytes_free")
+public func fm_bytes_free(_ ptr: UnsafeMutablePointer<UInt8>?) {
+    guard let ptr else { return }
+    free(ptr)
+}
 
 /// Frees a string allocated by the Swift layer (strdup).
 @_cdecl("fm_string_free")

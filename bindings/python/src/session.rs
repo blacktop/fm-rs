@@ -23,6 +23,7 @@ use crate::tool::{dict_to_json, json_to_py, tools_from_python};
 #[derive(Debug, Clone)]
 pub struct Attachment {
     source: AttachmentSource,
+    orientation: Option<u32>,
     label: Option<String>,
 }
 
@@ -30,26 +31,46 @@ pub struct Attachment {
 enum AttachmentSource {
     File(String),
     ImageBytes(Vec<u8>),
+    TypedData {
+        content_type: String,
+        bytes: Vec<u8>,
+    },
 }
 
 #[pymethods]
 impl Attachment {
     /// Creates an image attachment from a file path.
     #[staticmethod]
-    #[pyo3(signature = (path, *, label=None))]
-    fn file(path: String, label: Option<String>) -> Self {
+    #[pyo3(signature = (path, *, label=None, orientation=None))]
+    fn file(path: String, label: Option<String>, orientation: Option<u32>) -> Self {
         Self {
             source: AttachmentSource::File(path),
+            orientation,
             label,
         }
     }
 
     /// Creates an image attachment from encoded image bytes (PNG, JPEG, HEIC, ...).
     #[staticmethod]
-    #[pyo3(signature = (data, *, label=None))]
-    fn image_bytes(data: Vec<u8>, label: Option<String>) -> Self {
+    #[pyo3(signature = (data, *, label=None, orientation=None))]
+    fn image_bytes(data: Vec<u8>, label: Option<String>, orientation: Option<u32>) -> Self {
         Self {
             source: AttachmentSource::ImageBytes(data),
+            orientation,
+            label,
+        }
+    }
+
+    /// Creates a generic typed-data attachment with a `UTType` identifier (macOS/iOS 27.2+).
+    #[staticmethod]
+    #[pyo3(signature = (content_type, data, *, label=None))]
+    fn data(content_type: String, data: Vec<u8>, label: Option<String>) -> Self {
+        Self {
+            source: AttachmentSource::TypedData {
+                content_type,
+                bytes: data,
+            },
+            orientation: None,
             label,
         }
     }
@@ -60,8 +81,35 @@ impl Attachment {
             AttachmentSource::ImageBytes(bytes) => {
                 format!("Attachment.image_bytes(<{} bytes>)", bytes.len())
             }
+            AttachmentSource::TypedData {
+                content_type,
+                bytes,
+            } => format!("Attachment.data({content_type:?}, <{} bytes>)", bytes.len()),
         }
     }
+}
+
+fn convert_attachments(attachments: &[Attachment]) -> Vec<fm_rs::Attachment<'_>> {
+    attachments
+        .iter()
+        .map(|attachment| {
+            let mut built = match &attachment.source {
+                AttachmentSource::File(path) => fm_rs::Attachment::file(path.as_str()),
+                AttachmentSource::ImageBytes(bytes) => fm_rs::Attachment::image_bytes(bytes),
+                AttachmentSource::TypedData {
+                    content_type,
+                    bytes,
+                } => fm_rs::Attachment::data(content_type.as_str(), bytes),
+            };
+            if let Some(orientation) = attachment.orientation {
+                built = built.with_orientation(orientation);
+            }
+            if let Some(label) = &attachment.label {
+                built = built.with_label(label.clone());
+            }
+            built
+        })
+        .collect()
 }
 
 /// Converts a Python system tool name to the fm-rs enum.
@@ -70,8 +118,9 @@ fn system_tool_from_name(name: &str) -> PyResult<fm_rs::SystemTool> {
         "ocr" => Ok(fm_rs::SystemTool::Ocr),
         "barcode_reader" => Ok(fm_rs::SystemTool::BarcodeReader),
         "spotlight_search" => Ok(fm_rs::SystemTool::SpotlightSearch),
+        "spotlight_search_compact" => Ok(fm_rs::SystemTool::SpotlightSearchCompact),
         other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "Unknown system tool '{other}'; expected 'ocr', 'barcode_reader', or 'spotlight_search'"
+            "Unknown system tool '{other}'; expected 'ocr', 'barcode_reader', 'spotlight_search', or 'spotlight_search_compact'"
         ))),
     }
 }
@@ -81,26 +130,30 @@ fn resolve_options(options: Option<&GenerationOptions>) -> fm_rs::GenerationOpti
     options.map_or_else(fm_rs::GenerationOptions::default, |o| o.inner().clone())
 }
 
-/// Runs a Python callback in a separate thread, receiving chunks via channel.
-///
-/// Returns a join handle that resolves to the callback result.
-fn spawn_callback_thread(
-    rx: mpsc::Receiver<String>,
+/// Runs a Python streaming session call on the main thread with the GIL
+/// released while forwarding chunks to `on_chunk` on a callback thread.
+fn run_py_stream(
+    py: Python<'_>,
+    inner: &fm_rs::Session,
     on_chunk: Py<PyAny>,
-) -> std::thread::JoinHandle<PyResult<()>> {
-    std::thread::spawn(move || {
+    stream_fn: impl FnOnce(&fm_rs::Session, mpsc::Sender<String>) -> fm_rs::Result<()> + Send,
+) -> PyResult<()> {
+    let (tx, rx) = mpsc::channel::<String>();
+    let callback_handle = std::thread::spawn(move || {
         for chunk in rx {
             Python::attach(|py| on_chunk.call1(py, (chunk.as_str(),)))?;
         }
         Ok(())
-    })
-}
+    });
 
-/// Waits for callback thread and combines results with stream result.
-fn finalize_stream(
-    callback_handle: std::thread::JoinHandle<PyResult<()>>,
-    stream_result: Result<(), fm_rs::Error>,
-) -> PyResult<()> {
+    // Call Swift FFI on the main thread with GIL released.
+    // Swift's Task.detached requires proper runtime context.
+    let inner_addr = std::ptr::from_ref(inner) as usize;
+    let stream_result = py.detach(move || {
+        let inner = unsafe { &*(inner_addr as *const fm_rs::Session) };
+        stream_fn(inner, tx)
+    });
+
     let callback_result = callback_handle
         .join()
         .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("Callback thread panicked"))?;
@@ -139,7 +192,8 @@ impl Session {
     ///     tools: Optional list of tool objects. Each tool must have name, description,
     ///            `arguments_schema` attributes and a call(args) method.
     ///     `system_tools`: Optional list of built-in Apple tool names
-    ///         ("ocr", "`barcode_reader`", "`spotlight_search`"); macOS/iOS 27+.
+    ///         ("ocr", "`barcode_reader`", "`spotlight_search`",
+    ///         "`spotlight_search_compact`"); macOS/iOS 27+.
     ///
     /// Raises:
     ///     `FmError`: If session creation fails.
@@ -266,11 +320,11 @@ impl Session {
         Ok(Response::from_inner(response))
     }
 
-    /// Sends a prompt with image attachments (macOS/iOS 27+).
+    /// Sends a prompt with image or typed-data attachments (macOS/iOS 27+).
     ///
     /// Args:
     ///     prompt: The text prompt to send.
-    ///     attachments: List of Attachment objects (file paths or image bytes).
+    ///     attachments: List of Attachment objects (file paths, image bytes, or typed data).
     ///     options: Optional generation options.
     ///
     /// Returns:
@@ -292,25 +346,65 @@ impl Session {
         let response = py
             .detach(move || {
                 let inner = unsafe { &*(inner_addr as *const fm_rs::Session) };
-                let converted: Vec<fm_rs::Attachment<'_>> = attachments
-                    .iter()
-                    .map(|attachment| {
-                        let built = match &attachment.source {
-                            AttachmentSource::File(path) => fm_rs::Attachment::file(path.as_str()),
-                            AttachmentSource::ImageBytes(bytes) => {
-                                fm_rs::Attachment::image_bytes(bytes)
-                            }
-                        };
-                        match &attachment.label {
-                            Some(label) => built.with_label(label.clone()),
-                            None => built,
-                        }
-                    })
-                    .collect();
+                let converted = convert_attachments(&attachments);
                 inner.respond_with_attachments(prompt, &converted, &opts)
             })
             .map_err(to_py_err)?;
         Ok(Response::from_inner(response))
+    }
+
+    /// Sends a prompt with attachments and streams incremental text deltas (macOS/iOS 27+).
+    #[pyo3(signature = (prompt, attachments, on_chunk, options=None))]
+    #[allow(clippy::needless_pass_by_value)]
+    fn stream_response_with_attachments(
+        &self,
+        py: Python<'_>,
+        prompt: &str,
+        attachments: Vec<Attachment>,
+        on_chunk: Py<PyAny>,
+        options: Option<&GenerationOptions>,
+    ) -> PyResult<()> {
+        let opts = resolve_options(options);
+        run_py_stream(py, &self.inner, on_chunk, move |inner, tx| {
+            let converted = convert_attachments(&attachments);
+            inner.stream_response_with_attachments(prompt, &converted, &opts, move |chunk: &str| {
+                let _ = tx.send(chunk.to_string());
+            })
+        })
+    }
+
+    /// Sends a prompt with attachments and returns a parsed structured JSON dict (macOS/iOS 27+).
+    #[pyo3(signature = (prompt, attachments, schema, options=None))]
+    fn respond_structured_with_attachments<'py>(
+        &self,
+        py: Python<'py>,
+        prompt: &str,
+        attachments: Vec<Attachment>,
+        schema: &Bound<'py, PyDict>,
+        options: Option<&GenerationOptions>,
+    ) -> PyResult<Py<PyAny>> {
+        let opts = resolve_options(options);
+        let schema_json = dict_to_json(py, schema)?;
+        let inner_addr = std::ptr::from_ref(&self.inner) as usize;
+        let json_str = py
+            .detach(move || {
+                let inner = unsafe { &*(inner_addr as *const fm_rs::Session) };
+                let converted = convert_attachments(&attachments);
+                inner.respond_json_with_attachments(prompt, &converted, &schema_json, &opts)
+            })
+            .map_err(to_py_err)?;
+
+        let value: serde_json::Value = serde_json::from_str(&json_str).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON response: {e}"))
+        })?;
+        json_to_py(py, &value)
+    }
+
+    /// Returns exact token usage recorded for the most recent completed response (macOS/iOS 27+).
+    fn last_response_usage(&self) -> Option<SessionUsage> {
+        self.inner
+            .last_response_usage()
+            .map(SessionUsage::from_inner)
     }
 
     /// Returns exact cumulative token usage for this session (macOS/iOS 27+).
@@ -392,20 +486,11 @@ impl Session {
         options: Option<&GenerationOptions>,
     ) -> PyResult<()> {
         let opts = resolve_options(options);
-        let (tx, rx) = mpsc::channel::<String>();
-        let callback_handle = spawn_callback_thread(rx, on_chunk);
-
-        // Call Swift FFI on the main thread with GIL released.
-        // Swift's Task.detached requires proper runtime context.
-        let inner_addr = std::ptr::from_ref(&self.inner) as usize;
-        let stream_result = py.detach(|| {
-            let inner = unsafe { &*(inner_addr as *const fm_rs::Session) };
+        run_py_stream(py, &self.inner, on_chunk, move |inner, tx| {
             inner.stream_response(prompt, &opts, move |chunk: &str| {
                 let _ = tx.send(chunk.to_string());
             })
-        });
-
-        finalize_stream(callback_handle, stream_result)
+        })
     }
 
     /// Sends a prompt and returns a structured JSON response.
@@ -503,20 +588,11 @@ impl Session {
     ) -> PyResult<()> {
         let opts = resolve_options(options);
         let schema_json = dict_to_json(py, schema)?;
-        let (tx, rx) = mpsc::channel::<String>();
-        let callback_handle = spawn_callback_thread(rx, on_chunk);
-
-        // Call Swift FFI on the main thread with GIL released.
-        // Swift's Task.detached requires proper runtime context.
-        let inner_addr = std::ptr::from_ref(&self.inner) as usize;
-        let stream_result = py.detach(|| {
-            let inner = unsafe { &*(inner_addr as *const fm_rs::Session) };
+        run_py_stream(py, &self.inner, on_chunk, move |inner, tx| {
             inner.stream_json(prompt, &schema_json, &opts, move |chunk: &str| {
                 let _ = tx.send(chunk.to_string());
             })
-        });
-
-        finalize_stream(callback_handle, stream_result)
+        })
     }
 
     /// Cancels an ongoing stream operation.

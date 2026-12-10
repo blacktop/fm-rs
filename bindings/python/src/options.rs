@@ -48,15 +48,19 @@ impl GenerationOptions {
     ///     temperature: Temperature for sampling (0.0-2.0). Higher values produce more random outputs.
     ///     sampling: Sampling strategy (Greedy or Random).
     ///     `max_response_tokens`: Maximum number of tokens in the response.
-    ///     seed: Random seed for reproducible generation (currently not supported by Apple's API).
+    ///     `top_k`: Top-k sampling cutoff (must be > 0).
+    ///     `probability_threshold`: Nucleus (top-p) sampling threshold in (0.0, 1.0].
+    ///     seed: Random seed for reproducible generation when using random sampling.
     ///     `tool_calling_mode`: "allowed", "required", or "disallowed"
     ///         (macOS/iOS 27+; ignored on older SDKs and runtimes).
     #[new]
-    #[pyo3(signature = (*, temperature=None, sampling=None, max_response_tokens=None, seed=None, tool_calling_mode=None))]
+    #[pyo3(signature = (*, temperature=None, sampling=None, max_response_tokens=None, top_k=None, probability_threshold=None, seed=None, tool_calling_mode=None))]
     fn new(
         temperature: Option<f64>,
         sampling: Option<Sampling>,
         max_response_tokens: Option<u32>,
+        top_k: Option<u32>,
+        probability_threshold: Option<f64>,
         seed: Option<u64>,
         tool_calling_mode: Option<&str>,
     ) -> PyResult<Self> {
@@ -79,11 +83,27 @@ impl GenerationOptions {
                 "Temperature must be between 0.0 and 2.0",
             ));
         }
+        if let Some(k) = top_k
+            && k == 0
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "top_k must be greater than 0",
+            ));
+        }
+        if let Some(threshold) = probability_threshold
+            && (!threshold.is_finite() || threshold <= 0.0 || threshold > 1.0)
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "probability_threshold must be in (0.0, 1.0]",
+            ));
+        }
 
         let inner = fm_rs::GenerationOptions {
             temperature,
             sampling: sampling.map(Into::into),
             max_response_tokens,
+            top_k,
+            probability_threshold,
             seed,
             tool_calling_mode,
         };
@@ -109,7 +129,19 @@ impl GenerationOptions {
         self.inner.max_response_tokens
     }
 
-    /// Random seed (currently not supported).
+    /// Top-k sampling cutoff.
+    #[getter]
+    fn top_k(&self) -> Option<u32> {
+        self.inner.top_k
+    }
+
+    /// Nucleus (top-p) sampling threshold.
+    #[getter]
+    fn probability_threshold(&self) -> Option<f64> {
+        self.inner.probability_threshold
+    }
+
+    /// Random seed for reproducible sampling.
     #[getter]
     fn seed(&self) -> Option<u64> {
         self.inner.seed
@@ -129,6 +161,12 @@ impl GenerationOptions {
         }
         if let Some(m) = self.inner.max_response_tokens {
             parts.push(format!("max_response_tokens={m}"));
+        }
+        if let Some(k) = self.inner.top_k {
+            parts.push(format!("top_k={k}"));
+        }
+        if let Some(p) = self.inner.probability_threshold {
+            parts.push(format!("probability_threshold={p}"));
         }
         if let Some(s) = self.inner.seed {
             parts.push(format!("seed={s}"));

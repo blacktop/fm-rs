@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.5,<2.0"]
+requires = ["maturin>=1.14.1,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -33,12 +33,9 @@ Issues = "https://github.com/blacktop/fm-rs/issues"
 [tool.maturin]
 features = ["pyo3/extension-module"]
 module-name = "fm"
-# rust-lang/rust#157750: Rust 1.97's LLVM objcopy can produce a misaligned Mach-O
-# string table when stripping; Cargo is also overridden in .cargo/config.toml.
-strip = false
 
 [dependency-groups]
 dev = [
     "pytest>=9.0",
-    "maturin>=1.5",
+    "maturin>=1.14.1",
 ]

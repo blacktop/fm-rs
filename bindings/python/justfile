@@ -6,8 +6,7 @@ set shell := ["bash", "-cu"]
 # Swift runtime path for macOS
 swift_lib := "DYLD_LIBRARY_PATH=/usr/lib/swift"
 macos_deployment_target := "26.0"
-# Work around rust-lang/rust#157750 until its LLVM fix reaches stable Rust.
-python_build_env := "env MACOSX_DEPLOYMENT_TARGET=" + macos_deployment_target + " CARGO_PROFILE_RELEASE_STRIP=none"
+python_build_env := "env MACOSX_DEPLOYMENT_TARGET=" + macos_deployment_target
 
 # Default recipe - show help
 default:
