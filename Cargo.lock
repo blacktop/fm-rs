@@ -195,7 +195,7 @@ checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "fm-python"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fm-rs",
  "pyo3",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "fm-rs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fm-rs-derive",
  "reqwest",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "fm-rs-derive"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proc-macro2",
  "quote",

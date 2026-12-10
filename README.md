@@ -31,14 +31,14 @@ selected by the build SDK and guarded at runtime.
 
 ```toml
 [dependencies]
-fm-rs = "0.3"
+fm-rs = "0.4"
 ```
 
 Enable the derive macro if you want compile-time schema generation:
 
 ```toml
 [dependencies]
-fm-rs = { version = "0.3", features = ["derive"] }
+fm-rs = { version = "0.4", features = ["derive"] }
 ```
 
 ## Quick Start
@@ -100,7 +100,7 @@ App ID has Apple's managed entitlement:
 
 ```toml
 [dependencies]
-fm-rs = { version = "0.3", features = ["private-cloud-compute"] }
+fm-rs = { version = "0.4", features = ["private-cloud-compute"] }
 ```
 
 ```rust
